@@ -333,7 +333,7 @@ def report(distribution: str) -> None:
             from contextlib import ExitStack
             from scripts.ci_selinux_nginx_egress_guest import guard, verify_fixed_loaded_policy
             from repocache.server_protected_namespace_bootstrap_v1 import (
-                _DEDICATED_WORKER_CLAIM, _require_dedicated_worker_claim,
+                _DEDICATED_WORKER_CLAIM, _require_dedicated_worker_claim, _DEDICATED_PUBLIC_CONTEXT,
             )
             from repocache.server_protected_state_store_v1 import _locked
             from repocache.server_protected_state_inspect_v1 import _walk
@@ -357,6 +357,39 @@ def report(distribution: str) -> None:
             assert not (STATE / "state-v2.json").exists()
             assert not (STATE / ".admin-candidate-v2.json").exists()
             print("PASS: fresh dedicated claim, exact signed worker, loaded policy and DNF receipt persist across real reboot; catalog withdrawn")
+            native = install_native_root_worker
+            executable = native._stage_authenticated_native_executable_candidate(
+                assets, **pins, dedicated_selinux=True)
+            assert executable["service_active"] is False
+            assert executable["service_enabled"] is False
+            assert executable["dedicated_executable_label_observed"] is True
+            executable_sha = executable["receipt_sha256"]
+            bootstrap = native._prepare_authenticated_initial_dedicated_bootstrap
+            config = Path("/etc/nginx/repocache.d/repocache.conf")
+            try:
+                bootstrap(assets, **pins, executable_receipt_sha256="0" * 64)
+            except stage_native_root_worker.WorkerStageError:
+                pass
+            else:
+                raise AssertionError("Foreign executable receipt accepted")
+            assert not config.parent.exists()
+            prepared = bootstrap(assets, **pins, executable_receipt_sha256=executable_sha)
+            assert prepared["status"] == "OWNED_DEDICATED_BOOTSTRAP_PREPARED"
+            assert prepared["authorizes_nginx_activation"] is False
+            assert prepared["authorizes_catalog_publication"] is False
+            assert prepared["authorizes_systemctl"] is False
+            assert config.read_bytes() == payloads[stage_native_root_worker.CONFIG]
+            assert hashlib.sha256(config.read_bytes()).hexdigest() == prepared["bootstrap_sha256"]
+            assert os.getxattr(config, "security.selinux").rstrip(b"\0") == _DEDICATED_PUBLIC_CONTEXT
+            again = bootstrap(assets, **pins, executable_receipt_sha256=executable_sha)
+            assert again == prepared
+            assert (config.stat().st_dev, config.stat().st_ino) == tuple(prepared["main_identity"])
+            assert not (STATE.parent / "public/catalog.json").exists()
+            assert not (STATE / "state-v2.json").exists()
+            for service in ("repocache-nginx.service", "nginx.service"):
+                assert run("/usr/bin/systemctl", "is-active", service).returncode == 3
+                assert run("/usr/bin/systemctl", "is-enabled", service).returncode == 1
+            print("PASS: exact signed inert dedicated bootstrap installed after DNF reboot, foreign receipt refused, exact repeat, catalog withdrawn")
             return
 
         # Move one step closer to a genuine installed v2 lifecycle without
