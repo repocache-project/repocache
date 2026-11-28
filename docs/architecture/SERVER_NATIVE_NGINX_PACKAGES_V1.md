@@ -2231,3 +2231,16 @@ then verified TLS 404-to-200 finalization and an exact active-service
 repeat. Routes remain disabled and the vendor unit remains stopped.
 This extension requires native execution before any operational acceptance
 claim; full active repository and final publisher acceptance remain separate.
+
+Explicit signed activation also recognizes a claimed initial-generation WAL
+after a verified boot-receipt rollover. The read-only selector reconstructs
+the exact inactive generation-one successor, including the expected catalog
+bytes, from the retained WAL and protected resources. It returns both the
+WAL and generation-manifest digests; prior-generation rollback retains its
+original pin shape. Selection alone does not authenticate the placement
+claim. The installer independently repeats selection under the state lock,
+authenticates the complete claim against the signed receipt, and checks the
+native payload and policy before dispatching the existing initial finalizer.
+Changed or incomplete evidence cannot fall through to legacy activation.
+No public command, auto-start or enablement is added. Native validation of
+this recovery entry remains required.
