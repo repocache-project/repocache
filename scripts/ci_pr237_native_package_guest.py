@@ -328,6 +328,36 @@ def report(distribution: str) -> None:
         for name in ("repocache-control.socket", "repocache-control.service"):
             assert run("/usr/bin/systemctl", "is-active", name).returncode != 0
         print("PASS: actual native APT/DNF completion persisted across kernel reboot; no NGINX or REPOCACHE autostart")
+        if (ROOT / "fresh-dedicated-policy.json").is_file():
+            assert distribution == "almalinux"
+            from contextlib import ExitStack
+            from scripts.ci_selinux_nginx_egress_guest import guard, verify_fixed_loaded_policy
+            from repocache.server_protected_namespace_bootstrap_v1 import (
+                _DEDICATED_WORKER_CLAIM, _require_dedicated_worker_claim,
+            )
+            from repocache.server_protected_state_store_v1 import _locked
+            from repocache.server_protected_state_inspect_v1 import _walk
+            guard()
+            policy = json.loads((ROOT / "fresh-dedicated-policy.json").read_bytes())
+            assert verify_fixed_loaded_policy(policy["compiled_policy_sha256"]) == policy["compiled_policy_sha256"]
+            payloads, receipt = stage_native_root_worker._authenticated_payloads(assets, **pins, system=None)
+            assert stage_native_root_worker._signed_owned_policy_from_worker(
+                payloads[stage_native_root_worker.WORKER])["policy_sha256"] == policy["policy_sha256"]
+            digest = hashlib.sha256(stage_native_root_worker._json_line(receipt)).hexdigest()
+            with ExitStack() as stack:
+                rootfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                stack.callback(os.close, rootfd)
+                statefd = stack.enter_context(_locked(rootfd, 0))
+                public, chain = _walk(rootfd, ("var", "lib", "repocache", "public"), stack, 0)
+                _require_dedicated_worker_claim(rootfd, chain[-2][2], statefd, public, digest)
+                assert not os.listdir(public)
+                assert hashlib.sha256((STATE / _DEDICATED_WORKER_CLAIM).read_bytes()).hexdigest() == (
+                    ROOT / "fresh-dedicated-claim-sha256.txt").read_text().strip()
+            assert not Path("/etc/nginx/repocache.d").exists()
+            assert not (STATE / "state-v2.json").exists()
+            assert not (STATE / ".admin-candidate-v2.json").exists()
+            print("PASS: fresh dedicated claim, exact signed worker, loaded policy and DNF receipt persist across real reboot; catalog withdrawn")
+            return
 
         # Move one step closer to a genuine installed v2 lifecycle without
         # applying any candidate, starting the fixed control socket, or

@@ -696,6 +696,7 @@ def _authenticated_dedicated_placement_boundary(
         _reject("DEDICATED_POLICY_SIGNED_WORKER_REFUSED")
     worker = payloads[stage.WORKER]
     policy = stage._signed_owned_policy_from_worker(worker)
+
     def fresh_footprint():
         from repocache.server_native_nginx_ownership_v1 import (
             _NGINX_MARKERS, _scan_nginx_process_footprint,

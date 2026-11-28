@@ -152,7 +152,7 @@ def main() -> None:
         try:
             place(assets, **pins)
         except stage_native_root_worker.WorkerStageError as error:
-            assert str(error).startswith("WORKER_PLACEMENT_DEDICATED_POLICY_")
+            assert str(error) == "WORKER_PLACEMENT_DEDICATED_POLICY_INVENTORY_REFUSED", str(error)
         else:
             raise AssertionError("Missing dedicated policy accepted")
         assert not Path("/var/lib/repocache").exists()
@@ -242,6 +242,11 @@ def main() -> None:
         public_dir = state.parent / "public"
         assert claim.is_file() and not list(public_dir.iterdir())
         assert os.getxattr(public_dir, "security.selinux").rstrip(b"\0") == _DEDICATED_PUBLIC_CONTEXT
+        with (private_root / "fresh-dedicated-claim-sha256.txt").open("x") as out:
+            os.fchmod(out.fileno(), 0o600)
+            out.write(hashlib.sha256(claim.read_bytes()).hexdigest() + "\n")
+            out.flush()
+            os.fsync(out.fileno())
         assert not result["runtime_selinux_policy_verified"]
         assert not result["native_toolchain_provenance_verified"]
         assert not result["authorizes_policy_installation"]
