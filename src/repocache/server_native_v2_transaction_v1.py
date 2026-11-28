@@ -4524,10 +4524,19 @@ def _retained_rolled_dedicated_pins_locked(root_fd: int, state_fd: int, *, pendi
         if (wal is not None) != pending:
             _deny("OWNED_WAL_CHANGED")
         current = _read_owned_resources(state, nginx, public)
+        initial = False
         if pending:
             old, _ = _decode_owned_wal(wal, distribution="almalinux")
             if _json(wal, limit=_MAX_WAL)["version"] != 3:
                 _deny("OWNED_WAL_CHANGED")
+            if _validate_owned_resources(old, distribution="almalinux") is None:
+                # Only the claimed first-generation transaction can finish its
+                # successor. A prior-generation WAL still restores its prior state.
+                if _DEDICATED_WORKER_CLAIM not in os.listdir(state):
+                    _deny("OWNED_DEDICATED_INSTALLER_PLACEMENT_REFUSED")
+                old = _read_owned_initial_dedicated_prepared_locked(
+                    root_fd, *layout, expected_wal=wal, allow_published=True)
+                initial = True
             if current not in (old, {**old, _CATALOG: None}):
                 _deny("OWNED_LIVE_RESOURCE_DRIFT")
         else:
@@ -4559,6 +4568,11 @@ def _retained_rolled_dedicated_pins_locked(root_fd: int, state_fd: int, *, pendi
             def guard():
                 if pending:
                     _owned_live_guard(state, nginx, public, check_layout, wal, current)
+                    if initial and (
+                            _DEDICATED_WORKER_CLAIM not in os.listdir(state)
+                            or _read_owned_initial_dedicated_prepared_locked(
+                                root_fd, *layout, expected_wal=wal, allow_published=True) != old):
+                        _deny("OWNED_DEDICATED_INSTALLER_PIN_REFUSED")
                 else:
                     check_layout()
                     _no_conflicting_owned_wal_pending(state)
@@ -4580,8 +4594,9 @@ def _retained_rolled_dedicated_pins_locked(root_fd: int, state_fd: int, *, pendi
             return {key: record[key] for key in
                     ("profile_receipt_sha256", "executable_receipt_sha256")} | {
                 "boot_receipt_sha256": hashlib.sha256(expected).hexdigest(),
-                **({"wal_sha256": hashlib.sha256(wal).hexdigest()} if pending else
-                   {"generation_manifest_sha256": plan["generation_manifest_sha256"]}),
+                **({"wal_sha256": hashlib.sha256(wal).hexdigest()} if pending else {}),
+                **({"generation_manifest_sha256": plan["generation_manifest_sha256"]}
+                   if initial or not pending else {}),
             }
 
 

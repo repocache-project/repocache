@@ -2685,7 +2685,9 @@ def _authenticated_prepared_dedicated_bridge(
                      prepare_runtime=prepare_runtime, pending_placement=pending_placement)
         if (type(initial_pending_action) is not str
                 or initial_pending_action not in _INITIAL_PENDING_ACTIONS
-                or recovery_pins is None or expected_rolled_pins is not None
+                or (not (initial_pending_action == "finish" and recovery_pins is None
+                         and expected_rolled_pins is not None)
+                    and (recovery_pins is None or expected_rolled_pins is not None))
                 or initial_action is not None
                 or {key: value for key, value in flags.items() if value} !=
                    _INITIAL_PENDING_ACTIONS[initial_pending_action]):
@@ -3124,6 +3126,9 @@ def _select_rolled_activation_recovery_locked(root: int, state: int, distributio
     selected = select(root, state)
     fields = {"executable_receipt_sha256", "profile_receipt_sha256",
               "boot_receipt_sha256", "wal_sha256" if pending else "generation_manifest_sha256"}
+    if (pending and _DEDICATED_WORKER_CLAIM in names and type(selected) is dict
+            and "generation_manifest_sha256" in selected):
+        fields.add("generation_manifest_sha256")
     if (type(selected) is not dict
             or set(selected) != fields
             or any(type(value) is not str or signatures.HEX64.fullmatch(value) is None
@@ -3176,7 +3181,11 @@ def activate_authenticated_native_nginx(
     # The signed bridge reconstructs the selection again under its own
     # lock and the installed child independently rechecks the exact pins.
     # A changed or failed selection never falls through to legacy start.
-    if "wal_sha256" in selected:
+    if {"wal_sha256", "generation_manifest_sha256"} <= set(selected):
+        report = _authenticated_prepared_dedicated_bridge(
+            assets, commit=commit, archive_sha256=archive_sha256,
+            recovery_pins=None, initial_pending_action="finish", expected_rolled_pins=selected)
+    elif "wal_sha256" in selected:
         report = _recover_authenticated_rolled_dedicated_nginx(
             assets, commit=commit, archive_sha256=archive_sha256, expected_pins=selected)
     else:
