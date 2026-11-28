@@ -2120,3 +2120,137 @@ def test_fresh_dedicated_worker_boundary_reauthenticates_before_placement(monkey
             assert "compile" not in calls
         if fault in ("compile", "wrong-worker", "wrong-policy", "wrong-compiled"):
             assert "observe" not in calls
+
+@pytest.mark.parametrize("fault", [
+    None, "distro", "invalid-pin", "claim", "package-journal", "proposal", "profile",
+    "namespace", "active", "enabled", "process", "policy", "native-trust", "rpm",
+    "vendor-drift", "executable", "late-policy", "late-claim", "late-executable",
+    "result-authority", "result-digest",
+])
+def test_initial_dedicated_bootstrap_requires_stopped_authenticated_boundary(monkeypatch, tmp_path, fault):
+    from contextlib import contextmanager
+    from repocache import server_native_v2_transaction_v1 as tx
+    from repocache import server_native_nginx_ownership_v1 as ownership
+    from repocache import server_native_nginx_effective_unit_v1 as unit
+    from repocache import server_native_nginx_executable_v1 as executable
+    from repocache import server_root_control_worker_v1 as worker
+
+    state_path = tmp_path / "state"
+    state_path.mkdir()
+    if fault == "proposal":
+        (state_path / install._PROPOSAL).touch()
+    if fault == "profile":
+        (state_path / unit._NAMESPACE_PROFILE_RECEIPT).touch()
+    commit, archive, pin = "a"*40, "b"*64, "c"*64
+    payloads = {stage.WORKER: b"worker", stage.CONFIG: install._OWNED_BOOTSTRAP_CONFIG}
+    receipt = {"source_sha": commit, "archive_sha256": archive}
+    placement_sha = hashlib.sha256(stage._json_line(receipt)).hexdigest()
+    calls = []
+    in_core = False
+
+    def reject(reason):
+        raise stage.WorkerStageError(reason)
+
+    @contextmanager
+    def locked(root, uid, **kw):
+        assert uid == 0 and kw == {"allow_native_package_parent_changes": True}
+        fd = os.open(state_path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+
+    def claim(root, state, digest):
+        assert digest == placement_sha
+        if fault == "claim" or (fault == "late-claim" and in_core):
+            reject("claim")
+        calls.append("claim")
+
+    def policy(*args, **kwargs):
+        assert kwargs == dict(commit=commit, archive_sha256=archive,
+                              expected_payloads=payloads, expected_receipt=receipt,
+                              require_fresh_footprint=False)
+        def check():
+            if fault == "policy" or (fault == "late-policy" and in_core):
+                reject("policy")
+            calls.append("policy")
+        return check
+
+    def systemctl(action):
+        assert action in ("is-active", "is-enabled")
+        if action == "is-active":
+            return (0, b"active\n") if fault == "active" else (3, b"inactive\n")
+        return (0, b"enabled\n") if fault == "enabled" else (1, b"disabled\n")
+
+    def rpm(work, package):
+        if fault == "rpm":
+            reject("rpm")
+        return "e"*64, "f"*64
+
+    def verify(directory, **kw):
+        assert kw == dict(expected_receipt_sha256=pin, distribution="almalinux",
+                          package_identity="fixture-package", native_payload_sha256="e"*64,
+                          authenticated_sha256="f"*64, release_source_sha=commit,
+                          release_archive_sha256=archive, dedicated_policy_sha256="d"*64)
+        if fault == "executable":
+            reject("executable")
+        return {"executable_identity": (1, 3 if fault == "late-executable" and in_core else 2)}
+
+    def core(root, state, *, recheck_owned):
+        nonlocal in_core
+        assert all(name in calls for name in ("claim", "policy"))
+        calls.append("core")
+        in_core = True
+        recheck_owned()
+        return {"status": "OWNED_DEDICATED_BOOTSTRAP_PREPARED",
+                "bootstrap_sha256": ("0"*64 if fault == "result-digest" else
+                                     hashlib.sha256(payloads[stage.CONFIG]).hexdigest()),
+                "authorizes_nginx_activation": fault == "result-authority",
+                "authorizes_catalog_publication": False}
+
+    monkeypatch.setattr(install, "_native_distro", lambda: "debian" if fault == "distro" else "almalinux")
+    monkeypatch.setattr(install, "require_native_host_preconditions", lambda: None)
+    monkeypatch.setattr(stage, "_authenticated_payloads", lambda *a, **kw: (payloads, receipt))
+    monkeypatch.setattr(stage, "_signed_owned_policy_from_worker", lambda raw: {"policy_sha256": "d"*64})
+    monkeypatch.setattr(stage, "_audit_worker_files", lambda *a: None)
+    monkeypatch.setattr(install, "_locked", locked)
+    monkeypatch.setattr(install, "_require_completed_dedicated_claim", claim)
+    monkeypatch.setattr(install, "_no_conflicting_owned_wal_pending", lambda fd: None)
+    monkeypatch.setattr(install, "_require_audited_native_package_for_activation",
+                        lambda *a, **kw: reject("journal") if fault == "package-journal" else None)
+    monkeypatch.setattr(install, "_read_v2", lambda *a: (None, None))
+    monkeypatch.setattr(os.path, "lexists", lambda p: fault == "namespace" and p == unit._NAMESPACE_PATH)
+    monkeypatch.setattr(install, "_nginx_systemctl", systemctl)
+    monkeypatch.setattr(install, "_own_systemctl", systemctl)
+    monkeypatch.setattr(install, "_own_service_observation", lambda **kw: {"main_pid_observed": 0})
+    monkeypatch.setattr(install, "_nginx_inactive_vendor_service", lambda *a: None)
+    monkeypatch.setattr(ownership, "_scan_nginx_process_footprint",
+                        lambda: "PROCESS_SCAN_UNVERIFIED" if fault == "process" else "PROCESS_NGINX_NOT_OBSERVED")
+    monkeypatch.setattr(install, "_authenticated_loaded_policy_boundary", policy)
+    monkeypatch.setattr(install, "_walk", lambda *a: (123, []))
+    monkeypatch.setattr(install, "_recheck", lambda *a: None)
+    monkeypatch.setattr(install, "_native_workspace_is_root_owned", lambda p: True)
+    monkeypatch.setattr(install, "_trusted_key", lambda p: fault != "native-trust")
+    monkeypatch.setattr(install, "_candidate_native_identity", lambda *a: "fixture-package")
+    monkeypatch.setattr(install, "_authenticate_candidate_rpm", rpm)
+    monkeypatch.setattr(worker, "_placement_file_digest",
+                        lambda *a: "0"*64 if fault == "vendor-drift" else "f"*64)
+    monkeypatch.setattr(executable, "verify_nginx_candidate_receipt", verify)
+    monkeypatch.setattr(tx, "_prepare_owned_dedicated_bootstrap_locked", core)
+
+    def invoke():
+        return install._prepare_authenticated_initial_dedicated_bootstrap(
+            tmp_path, commit=commit, archive_sha256=archive,
+            executable_receipt_sha256="invalid" if fault == "invalid-pin" else pin)
+
+    if fault is None:
+        report = invoke()
+        assert report["authorizes_systemctl"] is False
+        assert report["executable_receipt_sha256"] == pin
+        assert calls.count("core") == 1
+    else:
+        with pytest.raises(stage.WorkerStageError):
+            invoke()
+        if fault not in ("late-policy", "late-claim", "late-executable",
+                         "result-authority", "result-digest"):
+            assert "core" not in calls

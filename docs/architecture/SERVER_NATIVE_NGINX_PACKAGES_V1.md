@@ -2196,3 +2196,14 @@ signature and missing-policy refusal, repeated placement, legacy refusal,
 real DNF installation and post-reboot readback. The existing legacy and
 activation campaigns remain unchanged in scope. Full initial-generation
 service activation and finalization remain to be demonstrated.
+
+The next private stopped phase accepts only the completed dedicated claim,
+the exact signed worker, independently authenticated native executable receipt,
+and the exact stored compiled SELinux module. It rechecks the stopped vendor
+and REPOCACHE units, absence of profile/boot namespace and pending proposal,
+package and policy identities before and during the fixed inert configuration
+write. An unrelated receipt is refused before configuration placement. The
+fresh VM extension tests the fixed labels, exact repeat and withdrawn catalog
+after actual DNF and reboot. No CLI, service start, policy load, TLS generation,
+or catalog publication is granted by this phase. Native acceptance of the
+extension remains required.
