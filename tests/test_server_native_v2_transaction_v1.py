@@ -6511,7 +6511,8 @@ def test_discard_unpublished_initial_generation_fixture(filesystem, monkeypatch,
 
 
 @pytest.mark.parametrize("fault", ["stage", "restore", "proposal", "wal", "active",
-                                   "enabled", "profile", "namespace", "executable", "mixed"])
+                                   "enabled", "profile", "namespace", "executable", "mixed",
+                                   "missing-claim", "claim-drift"])
 def test_installed_initial_generation_retains_stopped_authority(filesystem, monkeypatch, fault):
     """Actual fixture lock and resources; simulate only installed host identity."""
     import fcntl
@@ -6539,6 +6540,27 @@ def test_installed_initial_generation_retains_stopped_authority(filesystem, monk
         path = state / name
         path.write_bytes(content)
         path.chmod(0o600)
+    from contextlib import ExitStack
+    from repocache import server_protected_namespace_bootstrap_v1 as bootstrap
+    # The namespace claim binds the actual fixture inodes. Only the SELinux
+    # attributes and installed-root dispatch are simulated here.
+    state.parent.chmod(0o711)
+    with ExitStack() as stack:
+        opened = []
+        for path in (state.parent, state, state.parent / "public"):
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, fd)
+            opened.append(fd)
+        claim = bootstrap._dedicated_worker_claim_bytes(rootfd, *opened, placement_sha)
+    claim_path = state / bootstrap._DEDICATED_WORKER_CLAIM
+    if fault != "missing-claim":
+        claim_path.write_bytes(b"foreign" if fault == "claim-drift" else claim)
+        claim_path.chmod(0o600)
+    monkeypatch.setattr(os, "listxattr", lambda fd: ["security.selinux"])
+    monkeypatch.setattr(os, "getxattr", lambda fd, name: native._DEDICATED_PUBLIC_CONTEXT + b"\0")
+    monkeypatch.setattr(native, "_verify_published_dedicated_worker_claim_under_lock",
+                        lambda root, fd, digest:
+                        bootstrap._verify_published_dedicated_worker_claim_under_lock(rootfd, fd, digest))
     old = _owned_bootstrap_resources()
     new = _owned_generation(active=False, distribution="almalinux")
     paths = _owned_fixture_paths(filesystem, old)

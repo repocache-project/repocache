@@ -1255,10 +1255,10 @@ def _prepare_authenticated_initial_dedicated_bootstrap(
                         or os.path.lexists(_NAMESPACE_PATH)
                         or os.path.lexists("/etc/systemd/system/" + _NAMESPACE_DROPIN_DIR)):
                     _reject("NATIVE_INITIAL_BOOTSTRAP_STATE_REFUSED")
-                if (_nginx_systemctl("is-enabled") != (1, b"disabled\\n")
-                        or _nginx_systemctl("is-active") != (3, b"inactive\\n")
-                        or _own_systemctl("is-enabled") != (1, b"disabled\\n")
-                        or _own_systemctl("is-active") != (3, b"inactive\\n")
+                if (_nginx_systemctl("is-enabled") != (1, b"disabled\n")
+                        or _nginx_systemctl("is-active") != (3, b"inactive\n")
+                        or _own_systemctl("is-enabled") != (1, b"disabled\n")
+                        or _own_systemctl("is-active") != (3, b"inactive\n")
                         or _own_service_observation(active=False)["main_pid_observed"] != 0
                         or _scan_nginx_process_footprint() != "PROCESS_NGINX_NOT_OBSERVED"):
                     _reject("NATIVE_INITIAL_BOOTSTRAP_STOPPED_REFUSED")
