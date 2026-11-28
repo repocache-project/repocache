@@ -58,6 +58,7 @@ from repocache.server_native_installed_storage_v1 import (
 )
 from repocache.server_protected_namespace_bootstrap_v1 import (
     _DEDICATED_PUBLIC_CONTEXT, _dedicated_public_directory, _dedicated_ancestry,
+    _DEDICATED_WORKER_CLAIM, _verify_published_dedicated_worker_claim_under_lock,
 )
 from repocache.server_native_nginx_package_journal_v1 import (
     _read_completed_native_install_under_lock, NativePackageJournalError,
@@ -927,7 +928,7 @@ def _read_wal(state_fd: int, name: str) -> tuple[dict, dict, bytes] | None:
 
 def _refuse_owned_nginx_transaction_artifacts(state_fd: int) -> None:
     """No legacy or bootstrap operation may consume an owned-domain WAL."""
-    for name in (_OWNED_WAL, _OWNED_WAL_TMP, _OWNED_MANIFEST,
+    for name in (_DEDICATED_WORKER_CLAIM, _OWNED_WAL, _OWNED_WAL_TMP, _OWNED_MANIFEST,
                  *(_OWNED_STAGES[key] for key in _OWNED_PRIVATE)):
         try:
             os.stat(name, dir_fd=state_fd, follow_symlinks=False)
@@ -4815,8 +4816,15 @@ def _installed_dedicated_lifecycle(pins: dict, *, prepare: bool, start: bool = F
                 or receipt["files"]["server-control-worker"] != pins["worker_sha256"]):
             _deny("OWNED_DEDICATED_INSTALLER_PLACEMENT_REFUSED")
 
+        claimed = _DEDICATED_WORKER_CLAIM in os.listdir(state)
+
         def placement():
             _recheck(chain, 0)
+            if initial_action is not None or initial_pending or claimed:
+                _verify_published_dedicated_worker_claim_under_lock(
+                    root, state, pins["placement_sha256"])
+            elif _DEDICATED_WORKER_CLAIM in os.listdir(state):
+                _deny("OWNED_DEDICATED_INSTALLER_PLACEMENT_REFUSED")
             if (_read_file(state, receipt_name, 0, 8192) != raw
                     or {name for name in os.listdir(state) if name.startswith(prefix)} != {complete}
                     or _read_file(state, complete, 0, 0) != b""):

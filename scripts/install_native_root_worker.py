@@ -40,6 +40,7 @@ from repocache.server_protected_namespace_bootstrap_v1 import (
     bootstrap_protected_namespace_under_root, _dedicated_ancestry,
     _dedicated_public_directory, _prepare_dedicated_worker_namespace_under_root,
     _require_dedicated_worker_claim, _DEDICATED_WORKER_CLAIM,
+    _verify_published_dedicated_worker_claim_under_lock,
 )
 from repocache.server_locked_manifest_reconcile_v1 import (
     _validate_proposed_v2_snapshot, preview_proposed_v2_state_transition,
@@ -673,9 +674,10 @@ def _compile_authenticated_fixed_dedicated_policy(
     }
 
 
-def _authenticated_dedicated_placement_boundary(
+def _authenticated_loaded_policy_boundary(
     assets: Path, *, commit: str, archive_sha256: str,
     expected_payloads: dict[str, bytes], expected_receipt: dict,
+    require_fresh_footprint: bool,
 ):
     """Bind fresh placement to a real signed release and loaded fixed module.
 
@@ -684,7 +686,7 @@ def _authenticated_dedicated_placement_boundary(
     payloads and stored HLL identity. It neither installs policy nor attests
     the full effective kernel policy or all transitive toolchain files.
     """
-    if _native_distro() != "almalinux":
+    if type(require_fresh_footprint) is not bool or _native_distro() != "almalinux":
         _reject("DEDICATED_POLICY_TARGET_REFUSED")
     require_native_host_preconditions()
     payloads, receipt = stage._authenticated_payloads(
@@ -714,7 +716,8 @@ def _authenticated_dedicated_placement_boundary(
         if _scan_nginx_process_footprint() != "PROCESS_NGINX_NOT_OBSERVED":
             _reject("NATIVE_NGINX_FOREIGN_FOOTPRINT")
 
-    fresh_footprint()
+    if require_fresh_footprint:
+        fresh_footprint()
     snapshot = _fixed_policy_tool_snapshot()
     proof = _authenticate_fixed_policy_tools()
     packages = proof.get("packages")
@@ -749,10 +752,21 @@ def _authenticated_dedicated_placement_boundary(
         # A separate native NGINX package transaction follows placement.
         # Do not adopt an existing vendor installation, even one that is
         # stopped. The ordinary package installer repeats its own checks.
-        fresh_footprint()
+        if require_fresh_footprint:
+            fresh_footprint()
         require_native_host_preconditions()
 
     return boundary
+
+
+def _authenticated_dedicated_placement_boundary(
+    assets: Path, *, commit: str, archive_sha256: str,
+    expected_payloads: dict[str, bytes], expected_receipt: dict,
+):
+    return _authenticated_loaded_policy_boundary(
+        assets, commit=commit, archive_sha256=archive_sha256,
+        expected_payloads=expected_payloads, expected_receipt=expected_receipt,
+        require_fresh_footprint=True)
 
 
 def _place_authenticated_fresh_dedicated_worker(
@@ -1229,7 +1243,25 @@ def _stage_authenticated_native_executable_candidate(
         # ancestor, state directory, lock and mount checks remain enforced.
         state = stack.enter_context(_locked(
             root, 0, allow_native_package_parent_changes=True))
+        claimed = _DEDICATED_WORKER_CLAIM in os.listdir(state)
+        policy_boundary = None
+        if claimed:
+            if not dedicated_selinux:
+                _reject("NATIVE_EXECUTABLE_DEDICATED_POLICY_REFUSED")
+            _verify_published_dedicated_worker_claim_under_lock(
+                root, state, hashlib.sha256(expected).hexdigest())
+            policy_boundary = _authenticated_loaded_policy_boundary(
+                assets, commit=commit, archive_sha256=archive_sha256,
+                expected_payloads=payloads, expected_receipt=receipt,
+                require_fresh_footprint=False)
+
         def require_boundary():
+            if claimed:
+                policy_boundary()
+                _verify_published_dedicated_worker_claim_under_lock(
+                    root, state, hashlib.sha256(expected).hexdigest())
+            elif _DEDICATED_WORKER_CLAIM in os.listdir(state):
+                _reject("NATIVE_EXECUTABLE_WORKER_RECEIPT_REFUSED")
             if labels is not None:
                 labels.finish()
             stage._audit_worker_files(Path("/"), payloads)
@@ -2623,6 +2655,9 @@ def _authenticated_prepared_dedicated_bridge(
                 if expected_rolled_pins is not None and recovery_pins != expected_rolled_pins:
                     _reject("NATIVE_DEDICATED_RECOVERY_PIN_REFUSED")
             validate_pins(recovery_pins)
+            claimed = _DEDICATED_WORKER_CLAIM in os.listdir(state)
+            if initial_action is not None or initial_pending or claimed:
+                _verify_published_dedicated_worker_claim_under_lock(root, state, placement_sha)
             if initial_action is not None:
                 from repocache.server_native_v2_transaction_v1 import (
                     _OWNED_WAL_TMP, _owned_layout_locked, _read_owned_resources,
@@ -2703,6 +2738,8 @@ def _authenticated_prepared_dedicated_bridge(
                 if _candidate_native_identity("almalinux", work) != package:
                     _reject("NATIVE_EXECUTABLE_PACKAGE_CHANGED")
             stage._audit_worker_files(Path("/"), payloads)
+            if initial_action is not None or initial_pending or claimed:
+                _verify_published_dedicated_worker_claim_under_lock(root, state, placement_sha)
     finally:
         os.close(root)
     # No protected resource changed before releasing the first lock.

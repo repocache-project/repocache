@@ -1237,7 +1237,7 @@ def test_fixed_policy_full_inventory_preserves_priority_and_disabled_state(monke
             guest._fixed_policy_inventory()
 
 
-@pytest.mark.parametrize("fault", ["stage", "restore", "proposal", "wal", "authority", "child", "mixed"])
+@pytest.mark.parametrize("fault", ["stage", "restore", "proposal", "wal", "authority", "child", "mixed", "claim"])
 def test_initial_installer_bridge_pins_proposal_and_stopped_result(monkeypatch, tmp_path, fault):
     from contextlib import contextmanager
     from types import SimpleNamespace
@@ -1269,6 +1269,11 @@ def test_initial_installer_bridge_pins_proposal_and_stopped_result(monkeypatch, 
     monkeypatch.setattr(stage, "_authenticated_payloads", lambda *a, **kw:
                         ({stage.CONFIG: install._BOOTSTRAP_CONFIG, stage.WORKER: b"worker"}, receipt))
     monkeypatch.setattr(stage, "_audit_worker_files", lambda *a: None)
+    def claim(root, state, digest):
+        assert locked and digest == hashlib.sha256(raw).hexdigest()
+        if fault == "claim":
+            raise stage.WorkerStageError("fixture claim refused")
+    monkeypatch.setattr(install, "_verify_published_dedicated_worker_claim_under_lock", claim)
     def read(fd, name, uid, limit):
         assert locked
         if name == install._RUNTIME_RECEIPT:
@@ -1339,7 +1344,7 @@ def test_initial_installer_bridge_pins_proposal_and_stopped_result(monkeypatch, 
 
 @pytest.mark.parametrize("action", ["profile", "load", "boot", "boot-resume", "boot-rollover",
                                     "storage", "runtime", "start", "finish"])
-@pytest.mark.parametrize("fault", ["none", "wal", "manifest", "child-report"])
+@pytest.mark.parametrize("fault", ["none", "wal", "manifest", "child-report", "claim"])
 def test_initial_pending_installer_pins_phase_and_successor(monkeypatch, tmp_path, action, fault):
     from contextlib import contextmanager
     from types import SimpleNamespace
@@ -1369,6 +1374,11 @@ def test_initial_pending_installer_pins_phase_and_successor(monkeypatch, tmp_pat
     monkeypatch.setattr(stage, "_authenticated_payloads", lambda *a, **kw:
                         ({stage.CONFIG: install._BOOTSTRAP_CONFIG, stage.WORKER: b"worker"}, receipt))
     monkeypatch.setattr(stage, "_audit_worker_files", lambda *a: None)
+    def claim(root, state, digest):
+        assert locked and digest == hashlib.sha256(raw).hexdigest()
+        if fault == "claim":
+            raise stage.WorkerStageError("fixture claim refused")
+    monkeypatch.setattr(install, "_verify_published_dedicated_worker_claim_under_lock", claim)
     def read(fd, name, uid, limit):
         assert locked
         if name == install._RUNTIME_RECEIPT:
