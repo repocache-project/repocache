@@ -155,18 +155,16 @@ def _kernel_policy_mount(directory):
     return mount_id
 
 
-def _kernel_policy_observation(*, include_policy: bool) -> dict:
-    """Read fixed selinuxfs objects; no policy effects or arbitrary path input.
+def _kernel_policy_observation() -> dict:
+    """Observe enforcing status and continuity within the current operation.
 
-    The status pin includes the boot UUID and sequence, including enforcing
-    changes and policy reloads. The binary pin additionally observes the
-    actual loaded kernel policy. Neither is an independent proof of all
-    transitive compiler inputs or of equivalence between store and kernel.
+    The kernel status sequence detects policy reloads and enforcement changes.
+    Do not read or hash the whole system policy; this is not attestation.
     """
     from contextlib import ExitStack
     from repocache.server_native_installed_storage_v1 import _mount
     from repocache.server_native_egress_candidate_v1 import _current_boot_id
-    if (type(include_policy) is not bool or os.uname().machine != "x86_64"
+    if (os.uname().machine != "x86_64"
             or os.getresuid() != (0, 0, 0) or os.getresgid() != (0, 0, 0)):
         _deny("KERNEL_POLICY_CONTEXT_REFUSED")
     try:
@@ -203,23 +201,6 @@ def _kernel_policy_observation(*, include_policy: bool) -> dict:
 
             boot = _current_boot_id()
             before = _decode_kernel_policy_status(read_status)
-            result = {}
-            if include_policy:
-                policy_fd, policy_info = fixed_leaf("policy")
-                digest = hashlib.sha256()
-                count = 0
-                while True:
-                    block = os.read(policy_fd, 65536)
-                    if not block:
-                        break
-                    count += len(block)
-                    if count > 64 * 1024 * 1024:
-                        _deny("KERNEL_POLICY_SIZE_REFUSED")
-                    digest.update(block)
-                if count == 0 or (policy_info.st_size and count != policy_info.st_size):
-                    _deny("KERNEL_POLICY_SIZE_REFUSED")
-                verify_leaf("policy", policy_fd, policy_info)
-                result["kernel_policy_sha256"] = digest.hexdigest()
             verify_leaf("status", status_fd, status_info)
             if (_identity(os.fstat(directory))[:6] != _identity(original)[:6]
                     or _identity(os.stat("/sys/fs/selinux", follow_symlinks=False))[:6]
@@ -228,10 +209,9 @@ def _kernel_policy_observation(*, include_policy: bool) -> dict:
                     or _current_boot_id() != boot
                     or _decode_kernel_policy_status(read_status) != before):
                 _deny("KERNEL_POLICY_STATUS_CHANGED")
-            result["kernel_policy_status_sha256"] = hashlib.sha256(
+            return {"kernel_policy_status_sha256": hashlib.sha256(
                 b"repocache-selinux-kernel-v1\0" + boot.encode("ascii") + b"\0" + before
-            ).hexdigest()
-            return result
+            ).hexdigest()}
     except NativeExecutableCandidateError:
         raise
     except (OSError, ValueError, TypeError, OverflowError):

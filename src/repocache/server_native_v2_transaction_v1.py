@@ -4789,7 +4789,7 @@ def _installed_dedicated_lifecycle(pins: dict, *, prepare: bool, start: bool = F
         digests.add("boot_receipt_sha256")
     if initial_pending:
         digests.update(("wal_sha256", "generation_manifest_sha256"))
-    kernel_fields = {"kernel_policy_sha256", "kernel_policy_status_sha256"}
+    kernel_fields = {"kernel_policy_status_sha256"}
     if type(pins) is dict and kernel_fields & set(pins):
         digests.update(kernel_fields)
     if initial_action is not None or initial_pending:
@@ -4846,20 +4846,19 @@ def _installed_dedicated_lifecycle(pins: dict, *, prepare: bool, start: bool = F
         if (kernel_fields <= set(pins)) is not requires_kernel:
             _deny("OWNED_DEDICATED_INSTALLER_POLICY_REFUSED")
 
-        def verify_kernel_policy(*, include_policy=False):
+        def verify_kernel_policy():
             if not requires_kernel:
                 return
-            expected = {key: pins[key] for key in (
-                kernel_fields if include_policy else {"kernel_policy_status_sha256"})}
+            expected = {key: pins[key] for key in kernel_fields}
             try:
-                if _kernel_policy_observation(include_policy=include_policy) != expected:
+                if _kernel_policy_observation() != expected:
                     _deny("OWNED_DEDICATED_INSTALLER_POLICY_CHANGED")
             except NativeV2TransactionError:
                 raise
             except (OSError, ValueError, TypeError):
                 _deny("OWNED_DEDICATED_INSTALLER_POLICY_REFUSED")
 
-        verify_kernel_policy(include_policy=True)
+        verify_kernel_policy()
 
         def placement():
             verify_kernel_policy()

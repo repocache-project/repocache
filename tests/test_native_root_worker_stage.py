@@ -1255,7 +1255,8 @@ def test_initial_installer_bridge_pins_proposal_and_stopped_result(monkeypatch, 
     calls = []
     from repocache import server_native_nginx_executable_v1 as executable
     policy_checks = []
-    kernel_pins = {"kernel_policy_sha256": "7"*64, "kernel_policy_status_sha256": "8"*64}
+    kernel_pins = {"kernel_policy_status_sha256": "8"*64}
+    kernel_checks = []
     def policy(*a, **kw):
         assert locked and kw["require_fresh_footprint"] is False
         def check():
@@ -1263,10 +1264,10 @@ def test_initial_installer_bridge_pins_proposal_and_stopped_result(monkeypatch, 
             if fault == "policy":
                 raise stage.WorkerStageError("fixture stored policy refused")
         return check
-    def kernel(*, include_policy):
-        result = dict(kernel_pins) if include_policy else {
-            "kernel_policy_status_sha256": kernel_pins["kernel_policy_status_sha256"]}
-        if fault == "kernel-drift" and include_policy:
+    def kernel():
+        kernel_checks.append(True)
+        result = dict(kernel_pins)
+        if fault == "kernel-drift" and len(kernel_checks) == 2:
             result["kernel_policy_status_sha256"] = "9"*64
         if fault == "late-kernel" and calls:
             result["kernel_policy_status_sha256"] = "9"*64
@@ -1385,7 +1386,8 @@ def test_initial_pending_installer_pins_phase_and_successor(monkeypatch, tmp_pat
     calls = []
     from repocache import server_native_nginx_executable_v1 as executable
     policy_checks = []
-    kernel_pins = {"kernel_policy_sha256": "7"*64, "kernel_policy_status_sha256": "8"*64}
+    kernel_pins = {"kernel_policy_status_sha256": "8"*64}
+    kernel_checks = []
     def policy(*a, **kw):
         assert locked and kw["require_fresh_footprint"] is False
         def check():
@@ -1393,10 +1395,10 @@ def test_initial_pending_installer_pins_phase_and_successor(monkeypatch, tmp_pat
             if fault == "policy":
                 raise stage.WorkerStageError("fixture stored policy refused")
         return check
-    def kernel(*, include_policy):
-        result = dict(kernel_pins) if include_policy else {
-            "kernel_policy_status_sha256": kernel_pins["kernel_policy_status_sha256"]}
-        if fault == "kernel-drift" and include_policy:
+    def kernel():
+        kernel_checks.append(True)
+        result = dict(kernel_pins)
+        if fault == "kernel-drift" and len(kernel_checks) == 2:
             result["kernel_policy_status_sha256"] = "9"*64
         if fault == "late-kernel" and calls:
             result["kernel_policy_status_sha256"] = "9"*64

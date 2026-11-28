@@ -2732,13 +2732,13 @@ def _authenticated_prepared_dedicated_bridge(
 
     def verify_kernel_policy(*, establish=False):
         try:
-            before = _kernel_policy_observation(include_policy=False)
+            before = _kernel_policy_observation()
             policy_boundary()
-            observed = _kernel_policy_observation(include_policy=True)
-            if (set(observed) != {"kernel_policy_sha256", "kernel_policy_status_sha256"}
+            observed = _kernel_policy_observation()
+            if (set(observed) != {"kernel_policy_status_sha256"}
                     or any(type(value) is not str or signatures.HEX64.fullmatch(value) is None
                            for value in observed.values())
-                    or before != {"kernel_policy_status_sha256": observed["kernel_policy_status_sha256"]}
+                    or before != observed
                     or (not establish and observed != kernel_pins)):
                 _reject("NATIVE_DEDICATED_KERNEL_POLICY_CHANGED")
             return observed
@@ -2870,7 +2870,7 @@ def _authenticated_prepared_dedicated_bridge(
                 **recovery_pins, **kernel_pins)
     try:
         if kernel_pins:
-            if _kernel_policy_observation(include_policy=False) != {
+            if _kernel_policy_observation() != {
                     "kernel_policy_status_sha256": kernel_pins["kernel_policy_status_sha256"]}:
                 _reject("NATIVE_DEDICATED_KERNEL_POLICY_CHANGED")
         result = subprocess.run(

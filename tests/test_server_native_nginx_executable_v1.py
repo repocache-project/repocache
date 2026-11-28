@@ -443,7 +443,7 @@ def test_kernel_policy_mount_requires_fixed_selinuxfs(monkeypatch, fault):
 
 
 @pytest.mark.skipif(os.geteuid() != 0 or os.getegid() != 0, reason="private root fixture")
-@pytest.mark.parametrize("fault", [None, "status-only", "permissive", "status-drift", "boot-drift",
+@pytest.mark.parametrize("fault", [None, "permissive", "status-drift", "boot-drift",
                                    "mount-drift", "policy-empty", "policy-symlink",
                                    "policy-writeable", "status-symlink", "foreign-leaf-mount"])
 def test_kernel_policy_observation_is_fixed_readonly_and_boot_bound(monkeypatch, tmp_path, fault):
@@ -480,7 +480,7 @@ def test_kernel_policy_observation_is_fixed_readonly_and_boot_bound(monkeypatch,
         boots.append(1)
         return ("a" if len(boots) == 1 or fault != "boot-drift" else "b") * 36
     def mount(fd):
-        if fault == "foreign-leaf-mount" and os.fstat(fd).st_ino == policy.lstat().st_ino:
+        if fault == "foreign-leaf-mount" and os.fstat(fd).st_ino == status.lstat().st_ino:
             return "43"
         return "42"
     def mount_check(fd):
@@ -498,16 +498,12 @@ def test_kernel_policy_observation_is_fixed_readonly_and_boot_bound(monkeypatch,
     monkeypatch.setattr(storage, "_mount", mount)
     monkeypatch.setattr(candidate, "_kernel_policy_mount", mount_check)
     monkeypatch.setattr(egress, "_current_boot_id", boot)
-    if fault in (None, "status-only"):
-        result = candidate._kernel_policy_observation(include_policy=fault is None)
+    if fault in (None, "policy-empty", "policy-symlink", "policy-writeable"):
+        result = candidate._kernel_policy_observation()
         expected = hashlib.sha256(b"repocache-selinux-kernel-v1\0" + b"a"*36 + b"\0" + raw).hexdigest()
-        assert result["kernel_policy_status_sha256"] == expected
-        if fault is None:
-            assert result["kernel_policy_sha256"] == hashlib.sha256(policy.read_bytes()).hexdigest()
-            assert opens == ["status", "policy"]
-        else:
-            assert set(result) == {"kernel_policy_status_sha256"} and opens == ["status"]
+        assert result == {"kernel_policy_status_sha256": expected}
     else:
         with pytest.raises(NativeExecutableCandidateError):
-            candidate._kernel_policy_observation(include_policy=True)
+            candidate._kernel_policy_observation()
+    assert "policy" not in opens
     assert status.is_file() and policy.is_file()

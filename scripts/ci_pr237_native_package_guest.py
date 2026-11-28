@@ -486,8 +486,8 @@ def report(distribution: str) -> None:
             from repocache.server_native_nginx_executable_v1 import _kernel_policy_observation
             from repocache.server_native_nginx_effective_unit_v1 import _NAMESPACE_PROFILE_RECEIPT
             from repocache.server_native_egress_candidate_v1 import _BOOT_EGRESS_RECEIPT
-            kernel = _kernel_policy_observation(include_policy=True)
-            assert _kernel_policy_observation(include_policy=True) == kernel
+            kernel = _kernel_policy_observation()
+            assert _kernel_policy_observation() == kernel
             profile = phase("profile")
             assert profile["status"] == "OWNED_DEDICATED_PROFILE_STAGED"
             pending["profile_receipt_sha256"] = profile["receipt_sha256"]
@@ -506,7 +506,7 @@ def report(distribution: str) -> None:
             assert boot["status"] == "NATIVE_EGRESS_BOOT_RECEIPT_VERIFIED"
             assert boot["initial_resources_verified"] is True
             assert hashlib.sha256((STATE / _BOOT_EGRESS_RECEIPT).read_bytes()).hexdigest() == boot["receipt_sha256"]
-            assert _kernel_policy_observation(include_policy=True) == kernel
+            assert _kernel_policy_observation() == kernel
             # This is a fixture-only handoff, not an authority or runtime
             # receipt. Each later phase reauthenticates the signed inputs.
             handoff = dict(pending, previous_boot_receipt_sha256=boot["receipt_sha256"],
@@ -685,7 +685,7 @@ def report(distribution: str) -> None:
         assert _current_boot_id() != saved["previous_boot_id"]
         policy = json.loads((ROOT / "fresh-dedicated-policy.json").read_bytes())
         assert verify_fixed_loaded_policy(policy["compiled_policy_sha256"]) == policy["compiled_policy_sha256"]
-        kernel = _kernel_policy_observation(include_policy=True)
+        kernel = _kernel_policy_observation()
         assert kernel["kernel_policy_status_sha256"] != saved["previous_kernel_status_sha256"]
         assert not os.path.lexists("/run/netns/repocache-nginx")
         wal = STATE / tx._OWNED_WAL
@@ -706,7 +706,7 @@ def report(distribution: str) -> None:
             assert run("/usr/bin/systemctl", "is-enabled", "nginx.service").returncode == 1
             assert run("/usr/bin/systemctl", "is-enabled", "repocache-nginx.service").returncode == 1
             assert run("/usr/bin/systemctl", "is-active", "repocache-nginx.service").returncode == (0 if active else 3)
-            assert _kernel_policy_observation(include_policy=True) == kernel
+            assert _kernel_policy_observation() == kernel
 
         def phase_action(action, *, overrides=None):
             guard()
@@ -793,7 +793,7 @@ def report(distribution: str) -> None:
         assert repeated.split(b"\r\n\r\n", 1)[1] == response.split(b"\r\n\r\n", 1)[1]
         assert not wal.exists()
         assert run("/usr/bin/systemctl", "is-active", "nginx.service").returncode == 3
-        assert _kernel_policy_observation(include_policy=True) == kernel
+        assert _kernel_policy_observation() == kernel
         print("PASS: first installed dedicated generation finalized, TLS 404 to 200, exact catalog and same-process repeat, no enablement")
     else:
         raise ValueError("Invalid phase")

@@ -2203,18 +2203,18 @@ extension remains required.
 
 The claimed installed dedicated phase bridge now reauthenticates the stored
 compiled policy and fixed distro-owned native tools before dispatch.
-It independently observes the loaded kernel policy bytes from the fixed
-SELinux filesystem and binds a bounded stable enforcing status observation
-to the current boot UUID. Both digest pins are private to the authenticated
-installer/installed-worker handoff; they are not accepted from an operator,
-socket peer or public CLI. The signed worker checks the actual kernel policy
-on entry and the boot/status sequence at retained ownership boundaries,
-including initial catalog publication. The parent reobserves the stored
-module, kernel bytes and status on successful return. These are continuity
-checks, not a global policy lock or a proof that the store and every
-effective kernel rule are equivalent. No policy loading or signing
-authority is granted. On drift, the affected operation fails closed;
-a pending WAL remains subject to its exact recovery rules.
+For v0.6.0 the fixed SELinux status observation binds enforcing mode and the
+policy-load sequence to the current boot UUID during one operation.
+The signed worker checks that status at retained ownership boundaries,
+including initial catalog publication; the parent rechecks the stored module
+and status before and after dispatch. The whole kernel policy is not read
+or hashed. Independent global policy attestation is deferred to #53; the
+existing signed owned-module verification remains. The status is not
+persisted as a policy identity between independent operations. Legitimate
+updates between operations are not refused solely because the global policy
+changed. A change during an operation still fails closed, leaving any pending
+WAL subject to its existing recovery rules. No policy loading or signing
+authority is granted.
 
 The fresh dedicated enforcing-VM campaign is extended from stopped
 generation-one rollback to real profile placement and manager reload,
