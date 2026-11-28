@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -279,6 +280,29 @@ def _dedicated_worker_claim_bytes(root, anchor, state, public, receipt_sha256):
     }, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
 
 
+def _read_dedicated_private(directory, name, maximum):
+    """Read a fixed protected leaf with the dedicated mount/xattr boundary."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK |
+                 os.O_CLOEXEC, dir_fd=directory)
+    try:
+        before = os.fstat(fd)
+        if (not stat.S_ISREG(before.st_mode)
+                or (before.st_uid, before.st_gid) != (0, 0)
+                or stat.S_IMODE(before.st_mode) != 0o600
+                or before.st_nlink != 1 or _mount(fd) != _mount(directory)
+                or set(os.listxattr(fd)) != {"security.selinux"}):
+            _deny("DEDICATED_WORKER_PRIVATE_METADATA_REFUSED")
+        raw = _read_file(directory, name, 0, maximum)
+        if (raw is None or _identity(os.fstat(fd)) != _identity(before)
+                or _identity(os.stat(name, dir_fd=directory, follow_symlinks=False)) != _identity(before)
+                or set(os.listxattr(fd)) != {"security.selinux"}
+                or _mount(fd) != _mount(directory)):
+            _deny("DEDICATED_WORKER_PRIVATE_CHANGED")
+        return raw
+    finally:
+        os.close(fd)
+
+
 def _require_dedicated_worker_claim(root, anchor, state, public, receipt_sha256, *, staged=False):
     """Require the exact durable claim, and any placement marker that exists."""
     if (type(receipt_sha256) is not str or re.fullmatch(r"[0-9a-f]{64}", receipt_sha256) is None
@@ -295,8 +319,8 @@ def _require_dedicated_worker_claim(root, anchor, state, public, receipt_sha256,
         _deny("DEDICATED_WORKER_NAMESPACE_CHANGED")
     _dedicated_public_directory(public)
     expected = _dedicated_worker_claim_bytes(root, anchor, state, public, receipt_sha256)
-    if (_read_file(state, _DEDICATED_WORKER_CLAIM, 0, 1024) != expected
-            or os.stat(_DEDICATED_WORKER_CLAIM, dir_fd=state, follow_symlinks=False).st_gid != 0):
+    if (_read_dedicated_private(state, LOCK_NAME, 0) != b""
+            or _read_dedicated_private(state, _DEDICATED_WORKER_CLAIM, 1024) != expected):
         _deny("DEDICATED_WORKER_CLAIM_REFUSED")
     pending = _WORKER_PLACEMENT_PREFIX + "pending-" + receipt_sha256
     complete = _WORKER_PLACEMENT_PREFIX + "complete-" + receipt_sha256
@@ -305,8 +329,7 @@ def _require_dedicated_worker_claim(root, anchor, state, public, receipt_sha256,
     if markers - {pending, complete} or (staged and markers):
         _deny("DEDICATED_WORKER_MARKER_REFUSED")
     for marker in markers:
-        if (_read_file(state, marker, 0, 0) != b""
-                or os.stat(marker, dir_fd=state, follow_symlinks=False).st_gid != 0):
+        if _read_dedicated_private(state, marker, 0) != b"":
             _deny("DEDICATED_WORKER_MARKER_REFUSED")
     if staged or complete not in markers:
         # The namespace claim is deliberately distinct from the placement
@@ -319,6 +342,43 @@ def _require_dedicated_worker_claim(root, anchor, state, public, receipt_sha256,
         if (names - allowed or os.listdir(public)
                 or set(os.listdir(anchor)) != {_STATE_NAME, _PUBLIC_NAME}):
             _deny("DEDICATED_WORKER_FOREIGN_NAMESPACE")
+
+
+def _verify_published_dedicated_worker_claim_under_lock(root_fd, state_fd, receipt_sha256):
+    """Observe the completed exact placement under the retained state lock.
+
+    No adoption, policy verification, receipt creation or service authority.
+    The caller independently authenticates the signed placement receipt.
+    """
+    try:
+        with ExitStack() as stack:
+            public, chain = _walk(root_fd, ("var", "lib", "repocache", "public"), stack, 0)
+            anchor = chain[-2][2]
+            lib = chain[-2][0]
+            _dedicated_ancestry(root_fd, chain)
+            complete = _WORKER_PLACEMENT_PREFIX + "complete-" + receipt_sha256
+            if ({name for name in os.listdir(state_fd)
+                 if name.startswith(_WORKER_PLACEMENT_PREFIX)} != {complete}
+                    or set(os.listdir(anchor)) != {_STATE_NAME, _PUBLIC_NAME}
+                    or any(name.startswith(_DEDICATED_WORKER_STAGE) for name in os.listdir(lib))):
+                _deny("DEDICATED_WORKER_PLACEMENT_INCOMPLETE")
+            _require_dedicated_worker_claim(root_fd, anchor, state_fd, public, receipt_sha256)
+            raw = _read_dedicated_private(state_fd, ".native-worker-receipt-v1.json", 8192)
+            if hashlib.sha256(raw).hexdigest() != receipt_sha256:
+                _deny("DEDICATED_WORKER_CLAIM_REFUSED")
+            _recheck(chain, 0)
+            if (_structural(os.stat(_STATE_NAME, dir_fd=anchor, follow_symlinks=False))
+                    != _structural(os.fstat(state_fd))
+                    or set(os.listdir(anchor)) != {_STATE_NAME, _PUBLIC_NAME}
+                    or {name for name in os.listdir(state_fd)
+                        if name.startswith(_WORKER_PLACEMENT_PREFIX)} != {complete}
+                    or any(name.startswith(_DEDICATED_WORKER_STAGE) for name in os.listdir(lib))):
+                _deny("DEDICATED_WORKER_NAMESPACE_CHANGED")
+            _require_dedicated_worker_claim(root_fd, anchor, state_fd, public, receipt_sha256)
+    except ProtectedBootstrapError:
+        raise
+    except (OSError, TypeError, ValueError):
+        _deny("DEDICATED_WORKER_CLAIM_REFUSED")
 
 
 def _prepare_dedicated_worker_namespace_under_root(root_fd, *, receipt_sha256, inject_fault=None):
