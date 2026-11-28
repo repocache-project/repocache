@@ -390,6 +390,75 @@ def report(distribution: str) -> None:
                 assert run("/usr/bin/systemctl", "is-active", service).returncode == 3
                 assert run("/usr/bin/systemctl", "is-enabled", service).returncode == 1
             print("PASS: exact signed inert dedicated bootstrap installed after DNF reboot, foreign receipt refused, exact repeat, catalog withdrawn")
+
+            # Synthetic operator input for generation one, not a publisher
+            # acceptance or a service activation. All routes remain disabled.
+            from scripts.ci_pr237_native_socket_guest import synthetic_local_tls
+            from repocache import server_native_v2_transaction_v1 as tx
+
+            synthetic_local_tls(distribution, dedicated=True)
+            document = json.loads((ROOT / "reviewed-install.json").read_bytes())
+            assert document["expected_state_generation"] == 0
+            assert document["deployment"]["listen"]["bind_address"] == "127.0.0.1"
+            assert all(row["desired_state"] == "disabled" for row in document["repositories"])
+            document["deployment"]["paths"]["generated_include"] = tx._OWNED_INCLUDE_PATH
+            reviewed = ROOT / "reviewed-fresh-dedicated.json"
+            proposal = ROOT / "reviewed-fresh-dedicated-proposal.json"
+            fd = os.open(reviewed, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(json.dumps(document).encode("ascii"))
+                stream.flush()
+                os.fsync(stream.fileno())
+            candidate = native.prepare_authenticated_proposal(
+                assets, reviewed, proposal, **pins,
+                decision_sha256=hashlib.sha256(reviewed.read_bytes()).hexdigest())
+            proposal_sha = candidate["proposed_state_sha256"]
+            assert candidate["requires_operator_review"] is True
+            assert candidate["authorizes_service_activation"] is False
+            staged = native.stage_authenticated_proposal(
+                assets, proposal, **pins, proposal_sha256=proposal_sha)
+            assert staged["expected_generation"] == 0
+            assert staged["authorizes_service_activation"] is False
+            assert native.stage_authenticated_proposal(
+                assets, proposal, **pins, proposal_sha256=proposal_sha) == staged
+            wal = STATE / tx._OWNED_WAL
+            catalog = STATE.parent / "public" / tx._CATALOG
+            manifest = STATE / tx._OWNED_MANIFEST
+            generation = STATE / "state-v2.json"
+            assert not any(path.exists() for path in (wal, catalog, manifest, generation))
+            assert verify_fixed_loaded_policy(policy["compiled_policy_sha256"]) == policy["compiled_policy_sha256"]
+            try:
+                native._stage_authenticated_initial_dedicated_generation(
+                    assets, **pins, executable_receipt_sha256=executable_sha,
+                    proposal_sha256="0" * 64)
+            except stage_native_root_worker.WorkerStageError:
+                pass
+            else:
+                raise AssertionError("Foreign initial proposal accepted")
+            assert not any(path.exists() for path in (wal, catalog, manifest, generation))
+            assert config.read_bytes() == payloads[stage_native_root_worker.CONFIG]
+            first = native._stage_authenticated_initial_dedicated_generation(
+                assets, **pins, executable_receipt_sha256=executable_sha,
+                proposal_sha256=proposal_sha)
+            assert first["status"] == "OWNED_INITIAL_INSTALLED_GENERATION_STAGED"
+            assert first["proposal_sha256"] == proposal_sha
+            assert first["catalog_withdrawn"] is True and first["recovery_required"] is True
+            assert hashlib.sha256(wal.read_bytes()).hexdigest() == first["wal_sha256"]
+            assert hashlib.sha256(manifest.read_bytes()).hexdigest() == first["generation_manifest_sha256"]
+            assert hashlib.sha256(generation.read_bytes()).hexdigest() == proposal_sha
+            assert not catalog.exists()
+            restored = native._restore_authenticated_initial_dedicated_generation(
+                assets, **pins, executable_receipt_sha256=executable_sha,
+                wal_sha256=first["wal_sha256"])
+            assert restored["status"] == "OWNED_INITIAL_INSTALLED_BOOTSTRAP_RESTORED"
+            assert restored["catalog_withdrawn"] is True and restored["recovery_required"] is False
+            assert not any(path.exists() for path in (wal, catalog, manifest, generation))
+            assert config.read_bytes() == payloads[stage_native_root_worker.CONFIG]
+            assert verify_fixed_loaded_policy(policy["compiled_policy_sha256"]) == policy["compiled_policy_sha256"]
+            for service in ("repocache-nginx.service", "nginx.service"):
+                assert run("/usr/bin/systemctl", "is-active", service).returncode == 3
+                assert run("/usr/bin/systemctl", "is-enabled", service).returncode == 1
+            print("PASS: initial dedicated installed generation staged under exact WAL and restored to stopped bootstrap; catalog stayed withdrawn")
             return
 
         # Move one step closer to a genuine installed v2 lifecycle without
