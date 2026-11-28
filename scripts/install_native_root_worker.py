@@ -278,6 +278,7 @@ def _place_worker_files(
     root: Path, payloads: dict[str, bytes], receipt: dict, *, unit_paths: tuple[str, ...],
     prepare_namespace: bool = False,
     _dedicated_policy_sha256: str | None = None,
+    _dedicated_host_release: tuple[Path, str, str] | None = None,
 ) -> None:
     # Private candidate composition only. The caller independently verifies
     # the release and loaded policy; the source digest is not that proof.
@@ -297,9 +298,19 @@ def _place_worker_files(
         fd = os.open(root, stage._DIRECTORY)
         stack.callback(os.close, fd)
         stage._protected_directory(fd)
-        if dedicated and _identity(os.fstat(fd)) == _identity(os.stat("/")):
-            # The current fresh composition is detached-root only. Actual
-            # first-install policy/activation orchestration is separate.
+        actual_root = _identity(os.fstat(fd)) == _identity(os.stat("/"))
+        host_boundary = None
+        if dedicated and actual_root:
+            if _dedicated_host_release is None:
+                _reject("NATIVE_WORKER_DEDICATED_HOST_PLACEMENT_REFUSED")
+            assets, commit, archive_sha256 = _dedicated_host_release
+            if root != Path("/"):
+                _reject("NATIVE_WORKER_DEDICATED_HOST_PLACEMENT_REFUSED")
+            host_boundary = _authenticated_dedicated_placement_boundary(
+                assets, commit=commit, archive_sha256=archive_sha256,
+                expected_payloads=payloads, expected_receipt=receipt)
+            host_boundary()
+        elif _dedicated_host_release is not None:
             _reject("NATIVE_WORKER_DEDICATED_HOST_PLACEMENT_REFUSED")
         usr = _open_directory(fd, "usr", stack)
         units = fd
@@ -318,6 +329,8 @@ def _place_worker_files(
                         or os.path.lexists(root / "run/repocache/server-control.sock")):
                     _reject("FOREIGN_EXISTING_DESTINATION")
             if dedicated:
+                if host_boundary is not None:
+                    host_boundary()
                 namespace = _prepare_dedicated_worker_namespace_under_root(
                     fd, receipt_sha256=digest)
                 if (namespace.get("dedicated_public_label_verified") is not True
@@ -334,6 +347,8 @@ def _place_worker_files(
 
             def check_public():
                 if dedicated:
+                    if host_boundary is not None:
+                        host_boundary()
                     labels.finish()
                     _recheck(public_chain, 0)
                     _dedicated_ancestry(fd, public_chain)
@@ -656,6 +671,102 @@ def _compile_authenticated_fixed_dedicated_policy(
         "authorizes_host_installation": False,
         "authorizes_nginx_activation": False,
     }
+
+
+def _authenticated_dedicated_placement_boundary(
+    assets: Path, *, commit: str, archive_sha256: str,
+    expected_payloads: dict[str, bytes], expected_receipt: dict,
+):
+    """Bind fresh placement to a real signed release and loaded fixed module.
+
+    The caller is a trusted standalone root installer, not a socket or CLI
+    request. This checks the signed source compilation, fixed native tool
+    payloads and stored HLL identity. It neither installs policy nor attests
+    the full effective kernel policy or all transitive toolchain files.
+    """
+    if _native_distro() != "almalinux":
+        _reject("DEDICATED_POLICY_TARGET_REFUSED")
+    require_native_host_preconditions()
+    payloads, receipt = stage._authenticated_payloads(
+        assets, commit=commit, archive_sha256=archive_sha256, system=None)
+    if (payloads != expected_payloads or receipt != expected_receipt
+            or receipt.get("source_sha") != commit
+            or receipt.get("archive_sha256") != archive_sha256
+            or payloads.get(stage.CONFIG) != _BOOTSTRAP_CONFIG):
+        _reject("DEDICATED_POLICY_SIGNED_WORKER_REFUSED")
+    worker = payloads[stage.WORKER]
+    policy = stage._signed_owned_policy_from_worker(worker)
+    snapshot = _fixed_policy_tool_snapshot()
+    proof = _authenticate_fixed_policy_tools()
+    packages = proof.get("packages")
+    if (proof.get("native_fixed_tool_payloads_verified") is not True
+            or type(packages) is not dict or set(packages) != _FIXED_POLICY_PACKAGES
+            or set(snapshot) != _FIXED_POLICY_PACKAGES
+            or any(packages[p].get("file_sha256") != snapshot[p][1] for p in packages)
+            or _fixed_policy_tool_snapshot() != snapshot):
+        _reject("DEDICATED_POLICY_NATIVE_TOOL_CHANGED")
+    compiled, report = _compile_authenticated_fixed_dedicated_policy(
+        assets, commit=commit, archive_sha256=archive_sha256)
+    digest = hashlib.sha256(compiled).hexdigest()
+    if (report.get("signed_source_compilation_observed") is not True
+            or report.get("source_sha") != commit
+            or report.get("archive_sha256") != archive_sha256
+            or report.get("worker_sha256") != hashlib.sha256(worker).hexdigest()
+            or report.get("policy_sha256") != policy["policy_sha256"]
+            or report.get("compiled_policy_sha256") != digest):
+        _reject("DEDICATED_POLICY_COMPILATION_REFUSED")
+
+    def boundary():
+        require_native_host_preconditions()
+        if _native_distro() != "almalinux" or _fixed_policy_tool_snapshot() != snapshot:
+            _reject("DEDICATED_POLICY_NATIVE_TOOL_CHANGED")
+        observed = _observe_fixed_dedicated_policy(digest)
+        if (observed.get("stored_hll_verified") is not True
+                or observed.get("enabled_priority") != 400
+                or observed.get("compiled_policy_sha256") != digest
+                or _fixed_policy_tool_snapshot() != snapshot):
+            _reject("DEDICATED_POLICY_LOADED_MODULE_REFUSED")
+        # A separate native NGINX package transaction follows placement.
+        # Do not adopt an existing vendor installation, even one that is
+        # stopped. The ordinary package installer repeats its own checks.
+        from repocache.server_native_nginx_ownership_v1 import (
+            _NGINX_MARKERS, _scan_nginx_process_footprint,
+        )
+        for path in _NGINX_MARKERS:
+            if path == _FIXED_STATE_ROOT:
+                continue
+            if os.path.lexists(path):
+                _reject("NATIVE_NGINX_FOREIGN_FOOTPRINT")
+        if _scan_nginx_process_footprint() != "PROCESS_NGINX_NOT_OBSERVED":
+            _reject("NATIVE_NGINX_FOREIGN_FOOTPRINT")
+        require_native_host_preconditions()
+
+    return boundary
+
+
+def _place_authenticated_fresh_dedicated_worker(
+    assets: Path, *, commit: str, archive_sha256: str,
+) -> dict:
+    """Private stopped AlmaLinux candidate, with already loaded exact policy.
+
+    Only authenticated worker placement; no public CLI dispatch, policy
+    loading, package effects, service start or catalog publication.
+    """
+    if _native_distro() != "almalinux":
+        _reject("DEDICATED_POLICY_TARGET_REFUSED")
+    require_native_host_preconditions()
+    payloads, receipt = stage._authenticated_payloads(
+        assets, commit=commit, archive_sha256=archive_sha256, system=None)
+    policy = stage._signed_owned_policy_from_worker(payloads[stage.WORKER])
+    _place_worker_files(
+        Path("/"), payloads, receipt, unit_paths=_systemd_unit_paths(),
+        prepare_namespace=True, _dedicated_policy_sha256=policy["policy_sha256"],
+        _dedicated_host_release=(assets, commit, archive_sha256))
+    return {**receipt, "status": "AUTHENTICATED_DEDICATED_WORKER_FILES_PLACED",
+            "runtime_selinux_policy_verified": False,
+            "native_toolchain_provenance_verified": False,
+            "authorizes_policy_installation": False,
+            "authorizes_nginx_activation": False}
 
 
 def install_authenticated_worker(
