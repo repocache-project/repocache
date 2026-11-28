@@ -2168,3 +2168,16 @@ limit (up to 4 MiB); the general native manager cap is unchanged. The
 query runs after exact RPM signature/identity verification, refuses command
 errors, diagnostics, invalid encoding and oversized inventory, and never
 exposes raw diagnostics. Native execution of this correction is required.
+
+The retained native package-effects journal now accepts the dedicated
+namespace claim only for the exact authenticated worker receipt on
+AlmaLinux. It reopens the fixed root-owned namespace beneath the same
+state lock, requires a complete worker placement and empty public
+catalog, and checks the exact claim, identities, modes, mounts and
+labels before journal publication, after publication and before the
+completion callback. A changed claim or foreign entry is refused;
+if publication already occurred the pending journal is retained.
+The ordinary Debian and legacy receipt allowlists remain unchanged.
+This is a private refusal-only composition: it does not authenticate
+the release or policy independently, perform package effects or enable
+actual-root dedicated placement.
