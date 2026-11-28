@@ -1237,7 +1237,8 @@ def test_fixed_policy_full_inventory_preserves_priority_and_disabled_state(monke
             guest._fixed_policy_inventory()
 
 
-@pytest.mark.parametrize("fault", ["stage", "restore", "proposal", "wal", "authority", "child", "mixed", "claim"])
+@pytest.mark.parametrize("fault", ["stage", "restore", "proposal", "wal", "authority", "child", "mixed", "claim",
+                                   "policy", "kernel-drift", "late-kernel"])
 def test_initial_installer_bridge_pins_proposal_and_stopped_result(monkeypatch, tmp_path, fault):
     from contextlib import contextmanager
     from types import SimpleNamespace
@@ -1252,6 +1253,26 @@ def test_initial_installer_bridge_pins_proposal_and_stopped_result(monkeypatch, 
     restoring = fault in ("restore", "wal")
     locked = False
     calls = []
+    from repocache import server_native_nginx_executable_v1 as executable
+    policy_checks = []
+    kernel_pins = {"kernel_policy_sha256": "7"*64, "kernel_policy_status_sha256": "8"*64}
+    def policy(*a, **kw):
+        assert locked and kw["require_fresh_footprint"] is False
+        def check():
+            policy_checks.append("stored")
+            if fault == "policy":
+                raise stage.WorkerStageError("fixture stored policy refused")
+        return check
+    def kernel(*, include_policy):
+        result = dict(kernel_pins) if include_policy else {
+            "kernel_policy_status_sha256": kernel_pins["kernel_policy_status_sha256"]}
+        if fault == "kernel-drift" and include_policy:
+            result["kernel_policy_status_sha256"] = "9"*64
+        if fault == "late-kernel" and calls:
+            result["kernel_policy_status_sha256"] = "9"*64
+        return result
+    monkeypatch.setattr(install, "_authenticated_loaded_policy_boundary", policy)
+    monkeypatch.setattr(executable, "_kernel_policy_observation", kernel)
     @contextmanager
     def lock(root, owner, **kw):
         nonlocal locked
@@ -1308,6 +1329,8 @@ def test_initial_installer_bridge_pins_proposal_and_stopped_result(monkeypatch, 
                             install._DEDICATED_INITIAL_STAGE_CHILD)
         compile(argv[-1], "<initial-child>", "exec")
         pins = json.loads(kw["input"])
+        assert all(pins[key] == value for key, value in kernel_pins.items())
+        assert policy_checks == ["stored"]
         assert pins["worker_sha256"] == hashlib.sha256(b"worker").hexdigest()
         assert "boot_receipt_sha256" not in pins and "profile_receipt_sha256" not in pins
         calls.append("child")
@@ -1339,12 +1362,12 @@ def test_initial_installer_bridge_pins_proposal_and_stopped_result(monkeypatch, 
     else:
         with pytest.raises(stage.WorkerStageError):
             invoke()
-    assert calls == (["child"] if fault in ("stage", "restore", "authority", "child") else [])
+    assert calls == (["child"] if fault in ("stage", "restore", "authority", "child", "late-kernel") else [])
 
 
 @pytest.mark.parametrize("action", ["profile", "load", "boot", "boot-resume", "boot-rollover",
                                     "storage", "runtime", "start", "finish"])
-@pytest.mark.parametrize("fault", ["none", "wal", "manifest", "child-report", "claim"])
+@pytest.mark.parametrize("fault", ["none", "wal", "manifest", "child-report", "claim", "policy", "kernel-drift", "late-kernel"])
 def test_initial_pending_installer_pins_phase_and_successor(monkeypatch, tmp_path, action, fault):
     from contextlib import contextmanager
     from types import SimpleNamespace
@@ -1357,6 +1380,26 @@ def test_initial_pending_installer_pins_phase_and_successor(monkeypatch, tmp_pat
     wal, manifest, boot = b"exact wal", b"exact manifest", b"exact boot"
     locked = False
     calls = []
+    from repocache import server_native_nginx_executable_v1 as executable
+    policy_checks = []
+    kernel_pins = {"kernel_policy_sha256": "7"*64, "kernel_policy_status_sha256": "8"*64}
+    def policy(*a, **kw):
+        assert locked and kw["require_fresh_footprint"] is False
+        def check():
+            policy_checks.append("stored")
+            if fault == "policy":
+                raise stage.WorkerStageError("fixture stored policy refused")
+        return check
+    def kernel(*, include_policy):
+        result = dict(kernel_pins) if include_policy else {
+            "kernel_policy_status_sha256": kernel_pins["kernel_policy_status_sha256"]}
+        if fault == "kernel-drift" and include_policy:
+            result["kernel_policy_status_sha256"] = "9"*64
+        if fault == "late-kernel" and calls:
+            result["kernel_policy_status_sha256"] = "9"*64
+        return result
+    monkeypatch.setattr(install, "_authenticated_loaded_policy_boundary", policy)
+    monkeypatch.setattr(executable, "_kernel_policy_observation", kernel)
     @contextmanager
     def lock(root, owner, **kw):
         nonlocal locked
@@ -1418,6 +1461,8 @@ def test_initial_pending_installer_pins_phase_and_successor(monkeypatch, tmp_pat
         compile(argv[-1], "<initial-pending-child>", "exec")
         assert "transaction._installed_initial_dedicated_pending(pins, " + repr(action) + ")" in argv[-1]
         data = json.loads(kw["input"])
+        assert all(data[key] == value for key, value in kernel_pins.items())
+        assert policy_checks == ["stored"]
         assert all(data[key] == value for key, value in pins.items())
         calls.append(action)
         report = dict(pins, initial_resources_verified=True, catalog_withdrawn=True,
@@ -1463,7 +1508,7 @@ def test_initial_pending_installer_pins_phase_and_successor(monkeypatch, tmp_pat
     else:
         with pytest.raises(stage.WorkerStageError):
             invoke()
-    assert calls == ([action] if fault in ("none", "child-report") else [])
+    assert calls == ([action] if fault in ("none", "child-report", "late-kernel") else [])
 
 @pytest.mark.skipif(os.geteuid() != 0, reason="requires disposable root-owned workspace")
 @pytest.mark.parametrize("fault", [

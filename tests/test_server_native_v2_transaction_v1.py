@@ -6512,7 +6512,7 @@ def test_discard_unpublished_initial_generation_fixture(filesystem, monkeypatch,
 
 @pytest.mark.parametrize("fault", ["stage", "restore", "proposal", "wal", "active",
                                    "enabled", "profile", "namespace", "executable", "mixed",
-                                   "missing-claim", "claim-drift"])
+                                   "missing-claim", "claim-drift", "missing-kernel", "kernel-digest", "kernel-status"])
 def test_installed_initial_generation_retains_stopped_authority(filesystem, monkeypatch, fault):
     """Actual fixture lock and resources; simulate only installed host identity."""
     import fcntl
@@ -6567,7 +6567,20 @@ def test_installed_initial_generation_retains_stopped_authority(filesystem, monk
     pins = dict(source_sha="a"*40, archive_sha256="b"*64, worker_sha256="d"*64,
                 placement_sha256=placement_sha, package_identity="nginx-core-0:1.2-3.x86_64",
                 native_payload_sha256="e"*64, binary_sha256="f"*64,
-                executable_receipt_sha256="1"*64)
+                executable_receipt_sha256="1"*64,
+                kernel_policy_sha256="7"*64, kernel_policy_status_sha256="8"*64)
+    if fault == "missing-kernel":
+        pins.pop("kernel_policy_sha256")
+    kernel_checks = []
+    def kernel(*, include_policy):
+        kernel_checks.append(include_policy)
+        result = {"kernel_policy_status_sha256": "8"*64}
+        if include_policy:
+            result["kernel_policy_sha256"] = "0"*64 if fault == "kernel-digest" else "7"*64
+        elif fault == "kernel-status":
+            result["kernel_policy_status_sha256"] = "0"*64
+        return result
+    monkeypatch.setattr(executable, "_kernel_policy_observation", kernel)
     wal = native._owned_wal_record(old, new, live=True)
     restoring = fault in ("restore", "wal")
     if restoring:
