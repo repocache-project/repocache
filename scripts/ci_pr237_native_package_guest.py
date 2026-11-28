@@ -459,6 +459,60 @@ def report(distribution: str) -> None:
                 assert run("/usr/bin/systemctl", "is-active", service).returncode == 3
                 assert run("/usr/bin/systemctl", "is-enabled", service).returncode == 1
             print("PASS: initial dedicated installed generation staged under exact WAL and restored to stopped bootstrap; catalog stayed withdrawn")
+
+            # Exercise the real installed first-generation phases, without
+            # synthesizing or replacing a protected receipt. Keep the initial
+            # WAL and catalog withdrawal through an actual kernel reboot.
+            first = native._stage_authenticated_initial_dedicated_generation(
+                assets, **pins, executable_receipt_sha256=executable_sha,
+                proposal_sha256=proposal_sha)
+            pending = dict(executable_receipt_sha256=executable_sha,
+                           generation_manifest_sha256=first["generation_manifest_sha256"],
+                           wal_sha256=first["wal_sha256"])
+            def phase(action, **extra):
+                guard()
+                observed = native._authenticated_initial_dedicated_pending(
+                    assets, **pins, action=action, recovery_pins={**pending, **extra})
+                assert observed["wal_sha256"] == pending["wal_sha256"]
+                assert observed["generation_manifest_sha256"] == pending["generation_manifest_sha256"]
+                assert observed["recovery_required"] is True and observed["catalog_withdrawn"] is True
+                assert not catalog.exists() and hashlib.sha256(wal.read_bytes()).hexdigest() == pending["wal_sha256"]
+                assert hashlib.sha256(generation.read_bytes()).hexdigest() == proposal_sha
+                for service in ("repocache-nginx.service", "nginx.service"):
+                    assert run("/usr/bin/systemctl", "is-active", service).returncode == 3
+                    assert run("/usr/bin/systemctl", "is-enabled", service).returncode == 1
+                return observed
+
+            from repocache.server_native_nginx_executable_v1 import _kernel_policy_observation
+            from repocache.server_native_nginx_effective_unit_v1 import _NAMESPACE_PROFILE_RECEIPT
+            from repocache.server_native_egress_candidate_v1 import _BOOT_EGRESS_RECEIPT
+            kernel = _kernel_policy_observation(include_policy=True)
+            assert _kernel_policy_observation(include_policy=True) == kernel
+            profile = phase("profile")
+            assert profile["status"] == "OWNED_DEDICATED_PROFILE_STAGED"
+            pending["profile_receipt_sha256"] = profile["receipt_sha256"]
+            assert hashlib.sha256((STATE / _NAMESPACE_PROFILE_RECEIPT).read_bytes()).hexdigest() == pending["profile_receipt_sha256"]
+            loaded = phase("load")
+            assert loaded["status"] == "OWNED_DEDICATED_PROFILE_LOADED"
+            assert loaded["profile_loaded"] is True and loaded["daemon_reloaded"] is True
+            assert phase("load") == {**loaded, "daemon_reloaded": False}
+            boot = phase("boot")
+            assert boot["status"] == "NATIVE_EGRESS_BOOT_RECEIPT_VERIFIED"
+            assert boot["initial_resources_verified"] is True
+            assert hashlib.sha256((STATE / _BOOT_EGRESS_RECEIPT).read_bytes()).hexdigest() == boot["receipt_sha256"]
+            assert _kernel_policy_observation(include_policy=True) == kernel
+            # This is a fixture-only handoff, not an authority or runtime
+            # receipt. Each later phase reauthenticates the signed inputs.
+            handoff = dict(pending, previous_boot_receipt_sha256=boot["receipt_sha256"],
+                           previous_boot_id=boot["boot_id"], proposal_sha256=proposal_sha,
+                           previous_kernel_status_sha256=kernel["kernel_policy_status_sha256"])
+            fd = os.open(ROOT / "fresh-dedicated-initial-phase.json",
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w", encoding="ascii") as stream:
+                json.dump(handoff, stream, sort_keys=True)
+                stream.flush()
+                os.fsync(stream.fileno())
+            print("PASS: installed initial WAL profile, manager load, first boot namespace and stable kernel policy; stopped and withdrawn before reboot")
             return
 
         # Move one step closer to a genuine installed v2 lifecycle without
@@ -607,10 +661,135 @@ def report(distribution: str) -> None:
         print("PASS: real post-reboot completed-package receipt corruption rejected under protected lock; existing staged proposal and service preserved")
         print("PASS: actual signed-fixture reviewed v2 proposal staged idempotently on booted host, without state commit or service activation")
         print("NOT VERIFIED: actual package-manager interruption recovery, publisher release signing, v2 activation")
+    elif phase == "fresh-finalize":
+        assert distribution == "almalinux"
+        from scripts.ci_selinux_nginx_egress_guest import guard, verify_fixed_loaded_policy
+        from repocache import server_native_v2_transaction_v1 as tx
+        from repocache.server_native_nginx_executable_v1 import _kernel_policy_observation
+        from repocache.server_native_egress_candidate_v1 import (
+            _BOOT_EGRESS_RECEIPT, _BOOT_EGRESS_HISTORY_PREFIX, _current_boot_id,
+        )
+        guard()
+        native = install_native_root_worker
+        saved = json.loads((ROOT / "fresh-dedicated-initial-phase.json").read_bytes())
+        assert set(saved) == {"executable_receipt_sha256", "profile_receipt_sha256",
+                              "generation_manifest_sha256", "wal_sha256",
+                              "previous_boot_receipt_sha256", "previous_boot_id",
+                              "proposal_sha256", "previous_kernel_status_sha256"}
+        assert _current_boot_id() != saved["previous_boot_id"]
+        policy = json.loads((ROOT / "fresh-dedicated-policy.json").read_bytes())
+        assert verify_fixed_loaded_policy(policy["compiled_policy_sha256"]) == policy["compiled_policy_sha256"]
+        kernel = _kernel_policy_observation(include_policy=True)
+        assert kernel["kernel_policy_status_sha256"] != saved["previous_kernel_status_sha256"]
+        assert not os.path.lexists("/run/netns/repocache-nginx")
+        wal = STATE / tx._OWNED_WAL
+        catalog = STATE.parent / "public" / tx._CATALOG
+        manifest = STATE / tx._OWNED_MANIFEST
+        generation = STATE / "state-v2.json"
+        boot_path = STATE / _BOOT_EGRESS_RECEIPT
+        pending = {key: saved[key] for key in ("executable_receipt_sha256", "profile_receipt_sha256",
+                                              "generation_manifest_sha256", "wal_sha256")}
+        def digest(path):
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+        def withdrawn(*, active=False):
+            assert not catalog.exists()
+            assert digest(wal) == pending["wal_sha256"]
+            assert digest(manifest) == pending["generation_manifest_sha256"]
+            assert digest(generation) == saved["proposal_sha256"]
+            assert run("/usr/bin/systemctl", "is-active", "nginx.service").returncode == 3
+            assert run("/usr/bin/systemctl", "is-enabled", "nginx.service").returncode == 1
+            assert run("/usr/bin/systemctl", "is-enabled", "repocache-nginx.service").returncode == 1
+            assert run("/usr/bin/systemctl", "is-active", "repocache-nginx.service").returncode == (0 if active else 3)
+            assert _kernel_policy_observation(include_policy=True) == kernel
+
+        def phase_action(action, *, overrides=None):
+            guard()
+            return native._authenticated_initial_dedicated_pending(
+                assets, **pins, action=action, recovery_pins={**pending, **(overrides or {})})
+
+        native_observation()
+        withdrawn()
+        assert digest(boot_path) == saved["previous_boot_receipt_sha256"]
+        rolled = phase_action("boot-rollover", overrides={
+            "previous_boot_receipt_sha256": saved["previous_boot_receipt_sha256"]})
+        assert rolled["boot_id"] == _current_boot_id()
+        assert rolled["receipt_sha256"] != saved["previous_boot_receipt_sha256"]
+        assert rolled["initial_resources_verified"] is True
+        assert digest(STATE / (_BOOT_EGRESS_HISTORY_PREFIX + saved["previous_boot_id"])) == saved["previous_boot_receipt_sha256"]
+        pending["boot_receipt_sha256"] = rolled["receipt_sha256"]
+        assert digest(boot_path) == pending["boot_receipt_sha256"]
+        assert phase_action("boot-resume") == rolled
+        withdrawn()
+        storage = phase_action("storage")
+        assert storage["status"] == "OWNED_DEDICATED_INITIAL_WAL_STORAGE_PREPARED"
+        withdrawn()
+        runtime = phase_action("runtime")
+        assert runtime["status"] == "OWNED_DEDICATED_INITIAL_WAL_RUNTIME_PREPARED"
+        assert runtime["scratch_count"] == 5 and runtime["storage"] == storage["storage"]
+        withdrawn()
+        for key in ("boot_receipt_sha256", "wal_sha256"):
+            try:
+                phase_action("start", overrides={key: "0" * 64})
+            except stage_native_root_worker.WorkerStageError:
+                pass
+            else:
+                raise AssertionError("Foreign initial start pin accepted")
+            withdrawn()
+        try:
+            started = phase_action("start")
+        except Exception:
+            print(run("/usr/bin/journalctl", "-u", "repocache-nginx.service",
+                      "-n", "20", "--no-pager").stdout[-4000:], flush=True)
+            raise
+        assert started["status"] == "OWNED_DEDICATED_INITIAL_WAL_START_OBSERVED"
+        assert started["catalog_observed"] is False and started["catalog_withdrawn"] is True
+        assert started["service_storage_mounts_verified"] and started["service_scratch_mounts_verified"]
+        withdrawn(active=True)
+
+        def https_catalog():
+            return subprocess.run(
+                ["/usr/sbin/ip", "netns", "exec", "repocache-nginx",
+                 "/usr/bin/python3", "-IS", "-B", "-c",
+                 "import sys;sys.path.insert(0,'/home/pr237ci/combined');"
+                 "from scripts.ci_pr237_native_socket_guest import https_response;"
+                 "sys.stdout.buffer.write(https_response('/.well-known/repocache/catalog.json'))"],
+                stdin=subprocess.DEVNULL, check=True, capture_output=True, timeout=15).stdout
+
+        assert https_catalog().startswith(b"HTTP/1.1 404 ")
+        print("PASS: first installed dedicated start after WAL boot rollover; verified TLS 404, service storage and scratch mounts, vendor stopped")
+        try:
+            phase_action("finish", overrides={"wal_sha256": "0" * 64})
+        except stage_native_root_worker.WorkerStageError:
+            pass
+        else:
+            raise AssertionError("Foreign initial finish pin accepted")
+        withdrawn(active=True)
+        assert https_catalog().startswith(b"HTTP/1.1 404 ")
+        finished = phase_action("finish")
+        assert finished["status"] == "OWNED_DEDICATED_INITIAL_WAL_COMMIT_OBSERVED"
+        assert finished["generation"] == 1 and finished["catalog_observed"] is True
+        assert finished["recovery_required"] is False and not wal.exists()
+        assert finished["main_pid"] == started["main_pid"]
+        assert finished["listener_inode"] == started["listener_inode"]
+        response = https_catalog()
+        assert response.startswith(b"HTTP/1.1 200 ") and response.endswith(catalog.read_bytes())
+        tracked = (manifest, generation, catalog, boot_path)
+        before = [(digest(path), path.stat().st_ino, path.stat().st_mtime_ns) for path in tracked]
+        again = native.activate_authenticated_native_nginx(assets, **pins)
+        assert again["status"] == "OWNED_DEDICATED_COMMITTED_ACTIVE_VERIFIED"
+        assert again["main_pid"] == started["main_pid"] and again["listener_inode"] == started["listener_inode"]
+        assert again["nginx_active_verified"] and not again["nginx_enabled_verified"]
+        assert not again["enablement_changed"]
+        assert [(digest(path), path.stat().st_ino, path.stat().st_mtime_ns) for path in tracked] == before
+        assert https_catalog().split(b"\r\n\r\n", 1)[1] == response.split(b"\r\n\r\n", 1)[1]
+        assert not wal.exists()
+        assert run("/usr/bin/systemctl", "is-active", "nginx.service").returncode == 3
+        assert _kernel_policy_observation(include_policy=True) == kernel
+        print("PASS: first installed dedicated generation finalized, TLS 404 to 200, exact catalog and same-process repeat, no enablement")
     else:
         raise ValueError("Invalid phase")
 
 if __name__ == "__main__":
     if len(sys.argv) != 3 or sys.argv[1] not in ("debian", "almalinux"):
-        raise SystemExit("Usage: synthetic-native-package.py debian|almalinux install|after")
+        raise SystemExit("Usage: synthetic-native-package.py debian|almalinux install|after|fresh-finalize")
     report(sys.argv[1])

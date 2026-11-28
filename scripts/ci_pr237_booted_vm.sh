@@ -223,6 +223,14 @@ if test "$scenario" = native-installer || test "$scenario" = native-package-inte
     printf 'before=%s\nafter=%s\n' "$boot_before" "$boot_after" > "$out/dedicated-fresh-reboot-ids.txt"
     set_stage fresh-dedicated-after-reboot
     sshguest "sudo /usr/bin/python3 -B /home/pr237ci/source/scripts/ci_pr237_native_package_guest.py almalinux after" > "$out/native-install-after-reboot.txt" 2>&1 || { cat "$out/native-install-after-reboot.txt"; exit 1; }
+    set_stage fresh-dedicated-initial-wal-reboot
+    sshguest 'sudo systemctl reboot' >/dev/null 2>&1 || true
+    waitssh "$boot_after"
+    final_boot="$(sshguest 'cat /proc/sys/kernel/random/boot_id')"
+    test "$final_boot" != "$boot_after"
+    printf 'before=%s\nafter=%s\n' "$boot_after" "$final_boot" > "$out/dedicated-fresh-wal-reboot-ids.txt"
+    set_stage fresh-dedicated-initial-wal-finalize
+    sshguest "sudo /usr/bin/python3 -B /home/pr237ci/source/scripts/ci_pr237_native_package_guest.py almalinux fresh-finalize" > "$out/native-fresh-finalize.txt" 2>&1 || { cat "$out/native-fresh-finalize.txt"; exit 1; }
     set_stage complete
     exit 0
   fi
