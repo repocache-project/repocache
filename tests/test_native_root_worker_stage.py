@@ -1997,3 +1997,116 @@ def test_fixed_rpm_file_inventory_bounds_large_signed_development_manifest(monke
         if fault in ("path", "scope"):
             assert not calls
     assert not list(work.iterdir())
+
+@pytest.mark.parametrize("fault", [
+    None, "distro", "host", "release", "receipt", "config", "foreign", "inaccessible",
+    "process", "tools", "tool-member", "tool-drift", "compile", "wrong-worker",
+    "wrong-policy", "wrong-compiled", "loaded", "wrong-priority", "loaded-drift",
+    "late-tool", "late-foreign",
+])
+def test_fresh_dedicated_worker_boundary_reauthenticates_before_placement(monkeypatch, tmp_path, fault):
+    from repocache import server_native_nginx_ownership_v1 as ownership
+    worker = b"authenticated worker"
+    policy = "a" * 64
+    compiled = b"compiled signed policy"
+    digest = hashlib.sha256(compiled).hexdigest()
+    commit, archive = "b"*40, "c"*64
+    assets = tmp_path / "assets"
+    payloads = {stage.WORKER: worker, stage.CONFIG: install._BOOTSTRAP_CONFIG}
+    receipt = {"source_sha": commit, "archive_sha256": archive}
+    calls = []
+    snapshot = {p: ((1, 2), "d"*64) for p in install._FIXED_POLICY_PACKAGES}
+    current = dict(snapshot)
+    foreign = tmp_path / "nginx"
+    monkeypatch.setattr(ownership, "_NGINX_MARKERS", (str(foreign), install._FIXED_STATE_ROOT))
+    monkeypatch.setattr(ownership, "_scan_nginx_process_footprint",
+                        lambda: "PROCESS_SCAN_UNVERIFIED" if fault == "process"
+                        else "PROCESS_NGINX_NOT_OBSERVED")
+    monkeypatch.setattr(install, "_native_distro",
+                        lambda: "debian" if fault == "distro" else "almalinux")
+
+    def host():
+        if fault == "host":
+            raise stage.WorkerStageError("fixture host refused")
+    monkeypatch.setattr(install, "require_native_host_preconditions", host)
+
+    def authenticate(place, **pins):
+        assert place == assets and pins == dict(commit=commit, archive_sha256=archive, system=None)
+        calls.append("release")
+        if fault == "release":
+            raise stage.WorkerStageError("fixture signature refused")
+        return ({**payloads, stage.CONFIG: b"foreign"} if fault == "config" else payloads,
+                {**receipt, "source_sha": "0"*40} if fault == "receipt" else receipt)
+
+    monkeypatch.setattr(stage, "_authenticated_payloads", authenticate)
+    monkeypatch.setattr(stage, "_signed_owned_policy_from_worker",
+                        lambda raw: {"policy_sha256": policy} if raw == worker else
+                        pytest.fail("foreign worker used"))
+    monkeypatch.setattr(install, "_fixed_policy_tool_snapshot", lambda: dict(current))
+
+    def tools():
+        calls.append("tools")
+        if fault == "tool-drift":
+            current.clear()
+        return {"native_fixed_tool_payloads_verified": fault != "tools",
+                "packages": {p: {"file_sha256": ("0"*64 if fault == "tool-member" else data[1])}
+                             for p, data in snapshot.items()}}
+
+    def compile_policy(place, **pins):
+        assert place == assets and pins == dict(commit=commit, archive_sha256=archive)
+        calls.append("compile")
+        return compiled, {"signed_source_compilation_observed": fault != "compile",
+                          "source_sha": commit, "archive_sha256": archive,
+                          "worker_sha256": ("0"*64 if fault == "wrong-worker" else
+                                            hashlib.sha256(worker).hexdigest()),
+                          "policy_sha256": "0"*64 if fault == "wrong-policy" else policy,
+                          "compiled_policy_sha256": "0"*64 if fault == "wrong-compiled" else digest}
+
+    def observe(value):
+        assert value == digest
+        calls.append("observe")
+        if fault == "loaded-drift":
+            current.clear()
+        return {"stored_hll_verified": fault != "loaded",
+                "enabled_priority": 100 if fault == "wrong-priority" else 400,
+                "compiled_policy_sha256": digest}
+
+    monkeypatch.setattr(install, "_authenticate_fixed_policy_tools", tools)
+    monkeypatch.setattr(install, "_compile_authenticated_fixed_dedicated_policy", compile_policy)
+    monkeypatch.setattr(install, "_observe_fixed_dedicated_policy", observe)
+    if fault == "foreign":
+        foreign.symlink_to(tmp_path / "missing")
+    if fault == "inaccessible":
+        real_lstat = os.lstat
+        def lstat(path, *args, **kwargs):
+            if path == str(foreign):
+                raise PermissionError("fixture refused")
+            return real_lstat(path, *args, **kwargs)
+        monkeypatch.setattr(os, "lstat", lstat)
+    def prepare():
+        return install._authenticated_dedicated_placement_boundary(
+            assets, commit=commit, archive_sha256=archive,
+            expected_payloads=payloads, expected_receipt=receipt)
+    if fault in (None, "late-tool", "late-foreign"):
+        boundary = prepare()
+        boundary()
+        assert calls == ["release", "tools", "compile", "observe"]
+        if fault is None:
+            boundary()
+            assert calls[-2:] == ["observe", "observe"]
+        else:
+            if fault == "late-tool":
+                current.clear()
+            else:
+                foreign.touch()
+            with pytest.raises(stage.WorkerStageError):
+                boundary()
+    else:
+        with pytest.raises(stage.WorkerStageError):
+            prepare()()
+        if fault in ("distro", "host", "release", "receipt", "config", "foreign", "inaccessible", "process"):
+            assert "tools" not in calls
+        if fault in ("tools", "tool-member", "tool-drift"):
+            assert "compile" not in calls
+        if fault in ("compile", "wrong-worker", "wrong-policy", "wrong-compiled"):
+            assert "observe" not in calls

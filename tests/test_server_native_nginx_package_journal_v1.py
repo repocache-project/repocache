@@ -1078,4 +1078,3 @@ def test_dedicated_package_journal_requires_exact_fresh_claim(tmp_path, monkeypa
         assert marker.is_file() and receipt.read_bytes() == raw
     finally:
         os.close(fd)
-

@@ -298,7 +298,7 @@ def _place_worker_files(
         fd = os.open(root, stage._DIRECTORY)
         stack.callback(os.close, fd)
         stage._protected_directory(fd)
-        actual_root = _identity(os.fstat(fd)) == _identity(os.stat("/"))
+        actual_root = dedicated and _identity(os.fstat(fd)) == _identity(os.stat("/"))
         host_boundary = None
         if dedicated and actual_root:
             if _dedicated_host_release is None:
@@ -696,13 +696,32 @@ def _authenticated_dedicated_placement_boundary(
         _reject("DEDICATED_POLICY_SIGNED_WORKER_REFUSED")
     worker = payloads[stage.WORKER]
     policy = stage._signed_owned_policy_from_worker(worker)
+    def fresh_footprint():
+        from repocache.server_native_nginx_ownership_v1 import (
+            _NGINX_MARKERS, _scan_nginx_process_footprint,
+        )
+        for path in _NGINX_MARKERS:
+            if path == _FIXED_STATE_ROOT:
+                continue
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                _reject("NATIVE_NGINX_FOREIGN_FOOTPRINT")
+            _reject("NATIVE_NGINX_FOREIGN_FOOTPRINT")
+        if _scan_nginx_process_footprint() != "PROCESS_NGINX_NOT_OBSERVED":
+            _reject("NATIVE_NGINX_FOREIGN_FOOTPRINT")
+
+    fresh_footprint()
     snapshot = _fixed_policy_tool_snapshot()
     proof = _authenticate_fixed_policy_tools()
     packages = proof.get("packages")
     if (proof.get("native_fixed_tool_payloads_verified") is not True
             or type(packages) is not dict or set(packages) != _FIXED_POLICY_PACKAGES
             or set(snapshot) != _FIXED_POLICY_PACKAGES
-            or any(packages[p].get("file_sha256") != snapshot[p][1] for p in packages)
+            or any(type(packages[p]) is not dict
+                   or packages[p].get("file_sha256") != snapshot[p][1] for p in packages)
             or _fixed_policy_tool_snapshot() != snapshot):
         _reject("DEDICATED_POLICY_NATIVE_TOOL_CHANGED")
     compiled, report = _compile_authenticated_fixed_dedicated_policy(
@@ -729,16 +748,7 @@ def _authenticated_dedicated_placement_boundary(
         # A separate native NGINX package transaction follows placement.
         # Do not adopt an existing vendor installation, even one that is
         # stopped. The ordinary package installer repeats its own checks.
-        from repocache.server_native_nginx_ownership_v1 import (
-            _NGINX_MARKERS, _scan_nginx_process_footprint,
-        )
-        for path in _NGINX_MARKERS:
-            if path == _FIXED_STATE_ROOT:
-                continue
-            if os.path.lexists(path):
-                _reject("NATIVE_NGINX_FOREIGN_FOOTPRINT")
-        if _scan_nginx_process_footprint() != "PROCESS_NGINX_NOT_OBSERVED":
-            _reject("NATIVE_NGINX_FOREIGN_FOOTPRINT")
+        fresh_footprint()
         require_native_host_preconditions()
 
     return boundary
