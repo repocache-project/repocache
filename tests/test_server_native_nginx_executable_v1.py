@@ -380,3 +380,134 @@ def test_readonly_executable_receipt_reuses_exact_placement_contract(tmp_path, f
     finally:
         os.close(vendor)
         os.close(parent)
+
+@pytest.mark.parametrize("fault", [None, "short", "oversize", "version", "odd", "permissive",
+                                   "unknown", "changed", "load-changed"])
+def test_kernel_policy_status_decodes_only_stable_enforcing_page(fault):
+    import struct
+    from repocache import server_native_nginx_executable_v1 as candidate
+    first = struct.pack("=5I", 1, 4, 1, 8, 0)
+    second = first
+    if fault == "short":
+        first = second = first[:-1]
+    elif fault == "oversize":
+        first = second = first + b"\0"
+    elif fault == "version":
+        first = second = struct.pack("=5I", 2, 4, 1, 8, 0)
+    elif fault == "odd":
+        first = second = struct.pack("=5I", 1, 5, 1, 8, 0)
+    elif fault == "permissive":
+        first = second = struct.pack("=5I", 1, 4, 0, 8, 0)
+    elif fault == "unknown":
+        first = second = struct.pack("=5I", 1, 4, 1, 8, 2)
+    elif fault == "changed":
+        second = struct.pack("=5I", 1, 6, 1, 8, 0)
+    elif fault == "load-changed":
+        second = struct.pack("=5I", 1, 6, 1, 9, 0)
+    read = iter((first, second)).__next__
+    if fault is None:
+        assert candidate._decode_kernel_policy_status(read) == first
+    else:
+        with pytest.raises(NativeExecutableCandidateError):
+            candidate._decode_kernel_policy_status(read)
+
+
+@pytest.mark.parametrize("fault", [None, "missing", "duplicate", "bind", "mountpoint", "type", "format"])
+def test_kernel_policy_mount_requires_fixed_selinuxfs(monkeypatch, fault):
+    import io
+    from repocache import server_native_nginx_executable_v1 as candidate
+    from repocache import server_native_installed_storage_v1 as storage
+    row = b"42 31 0:24 / /sys/fs/selinux rw,nosuid - selinuxfs selinuxfs rw\n"
+    if fault == "missing":
+        row = row.replace(b"42 ", b"43 ", 1)
+    elif fault == "duplicate":
+        row *= 2
+    elif fault == "bind":
+        row = row.replace(b" / /sys", b" /other /sys")
+    elif fault == "mountpoint":
+        row = row.replace(b"/sys/fs/selinux", b"/tmp/selinux")
+    elif fault == "type":
+        row = row.replace(b"- selinuxfs", b"- tmpfs")
+    elif fault == "format":
+        row = row.replace(b" - ", b" ")
+    monkeypatch.setattr(storage, "_mount", lambda fd: "42")
+    def open_mountinfo(path, mode):
+        assert path == "/proc/self/mountinfo" and mode == "rb"
+        return io.BytesIO(row)
+    monkeypatch.setattr(candidate, "open", open_mountinfo, raising=False)
+    if fault is None:
+        assert candidate._kernel_policy_mount(12) == "42"
+    else:
+        with pytest.raises(NativeExecutableCandidateError):
+            candidate._kernel_policy_mount(12)
+
+
+@pytest.mark.skipif(os.geteuid() != 0 or os.getegid() != 0, reason="private root fixture")
+@pytest.mark.parametrize("fault", [None, "status-only", "permissive", "status-drift", "boot-drift",
+                                   "mount-drift", "policy-empty", "policy-symlink",
+                                   "policy-writeable", "status-symlink", "foreign-leaf-mount"])
+def test_kernel_policy_observation_is_fixed_readonly_and_boot_bound(monkeypatch, tmp_path, fault):
+    import struct
+    from repocache import server_native_nginx_executable_v1 as candidate
+    from repocache import server_native_installed_storage_v1 as storage
+    from repocache import server_native_egress_candidate_v1 as egress
+    directory = tmp_path / "selinux"
+    directory.mkdir()
+    status, policy = directory / "status", directory / "policy"
+    raw = struct.pack("=5I", 1, 4, 0 if fault == "permissive" else 1, 8, 0)
+    status.write_bytes(raw)
+    policy.write_bytes(b"" if fault == "policy-empty" else b"fixture loaded kernel policy")
+    if fault in ("policy-symlink", "status-symlink"):
+        link = policy if fault == "policy-symlink" else status
+        target = tmp_path / "unrelated"
+        link.rename(target)
+        link.symlink_to(target)
+    if fault == "policy-writeable":
+        policy.chmod(0o666)
+    real_open, real_stat, real_pread = os.open, os.stat, os.pread
+    opens, boots, mounts = [], [], []
+    def open_fixed(name, flags, *args, **kw):
+        if name == "/sys/fs/selinux":
+            name = directory
+        if kw.get("dir_fd") is not None and name in ("status", "policy"):
+            opens.append(name)
+            assert flags & os.O_ACCMODE == os.O_RDONLY
+            assert flags & os.O_NOFOLLOW
+        return real_open(name, flags, *args, **kw)
+    def stat_fixed(name, *a, **kw):
+        return real_stat(directory if name == "/sys/fs/selinux" else name, *a, **kw)
+    def boot():
+        boots.append(1)
+        return ("a" if len(boots) == 1 or fault != "boot-drift" else "b") * 36
+    def mount(fd):
+        if fault == "foreign-leaf-mount" and os.fstat(fd).st_ino == policy.lstat().st_ino:
+            return "43"
+        return "42"
+    def mount_check(fd):
+        mounts.append(1)
+        return "43" if fault == "mount-drift" and len(mounts) > 1 else "42"
+    samples = []
+    def pread(fd, size, offset):
+        samples.append(1)
+        if fault == "status-drift" and len(samples) > 2:
+            return struct.pack("=5I", 1, 6, 1, 9, 0)
+        return real_pread(fd, size, offset)
+    monkeypatch.setattr(os, "open", open_fixed)
+    monkeypatch.setattr(os, "stat", stat_fixed)
+    monkeypatch.setattr(os, "pread", pread)
+    monkeypatch.setattr(storage, "_mount", mount)
+    monkeypatch.setattr(candidate, "_kernel_policy_mount", mount_check)
+    monkeypatch.setattr(egress, "_current_boot_id", boot)
+    if fault in (None, "status-only"):
+        result = candidate._kernel_policy_observation(include_policy=fault is None)
+        expected = hashlib.sha256(b"repocache-selinux-kernel-v1\0" + b"a"*36 + b"\0" + raw).hexdigest()
+        assert result["kernel_policy_status_sha256"] == expected
+        if fault is None:
+            assert result["kernel_policy_sha256"] == hashlib.sha256(policy.read_bytes()).hexdigest()
+            assert opens == ["status", "policy"]
+        else:
+            assert set(result) == {"kernel_policy_status_sha256"} and opens == ["status"]
+    else:
+        with pytest.raises(NativeExecutableCandidateError):
+            candidate._kernel_policy_observation(include_policy=True)
+    assert status.is_file() and policy.is_file()
