@@ -1204,6 +1204,118 @@ def _authenticate_fixed_policy_tools() -> dict:
     }
 
 
+def _prepare_authenticated_initial_dedicated_bootstrap(
+    assets: Path, *, commit: str, archive_sha256: str,
+    executable_receipt_sha256: str,
+) -> dict:
+    """Place only the signed inert configuration in a stopped owned namespace.
+
+    This private standalone installer phase does not load policy, start a
+    service, stage an operator proposal, or publish a catalog. It independently
+    authenticates the executable, worker, package and compiled policy, then
+    retains the same ownership boundary throughout configuration placement.
+    """
+    from repocache.server_native_nginx_executable_v1 import verify_nginx_candidate_receipt
+    from repocache.server_native_nginx_effective_unit_v1 import (
+        _NAMESPACE_PATH, _NAMESPACE_DROPIN_DIR, _NAMESPACE_PROFILE_RECEIPT,
+    )
+    from repocache.server_native_egress_candidate_v1 import _BOOT_EGRESS_RECEIPT
+    from repocache.server_native_v2_transaction_v1 import _prepare_owned_dedicated_bootstrap_locked
+    from repocache.server_root_control_worker_v1 import _placement_file_digest
+    from repocache.server_native_nginx_ownership_v1 import _scan_nginx_process_footprint
+
+    if (_native_distro() != "almalinux"
+            or type(executable_receipt_sha256) is not str
+            or signatures.HEX64.fullmatch(executable_receipt_sha256) is None):
+        _reject("NATIVE_INITIAL_BOOTSTRAP_PIN_REFUSED")
+    require_native_host_preconditions()
+    payloads, receipt = stage._authenticated_payloads(
+        assets, commit=commit, archive_sha256=archive_sha256, system=None)
+    if payloads.get(stage.CONFIG) != _OWNED_BOOTSTRAP_CONFIG:
+        _reject("NATIVE_SIGNED_CONFIG_UNEXPECTED")
+    placement_sha = hashlib.sha256(stage._json_line(receipt)).hexdigest()
+    policy_sha = stage._signed_owned_policy_from_worker(payloads[stage.WORKER])["policy_sha256"]
+    try:
+        with ExitStack() as stack:
+            root = os.open("/", stage._DIRECTORY)
+            stack.callback(os.close, root)
+            state = stack.enter_context(_locked(
+                root, 0, allow_native_package_parent_changes=True))
+
+            def stopped_owner():
+                _require_completed_dedicated_claim(root, state, placement_sha)
+                stage._audit_worker_files(Path("/"), payloads)
+                _no_conflicting_owned_wal_pending(state)
+                _require_audited_native_package_for_activation(state, distribution="almalinux")
+                if (_read_v2(state, 0)[0] is not None
+                        or _named(state, _PROPOSAL) is not None
+                        or any(name.startswith((_NAMESPACE_PROFILE_RECEIPT.removesuffix(".json"),
+                                                 _BOOT_EGRESS_RECEIPT.removesuffix(".json")))
+                               for name in os.listdir(state))
+                        or os.path.lexists(_NAMESPACE_PATH)
+                        or os.path.lexists("/etc/systemd/system/" + _NAMESPACE_DROPIN_DIR)):
+                    _reject("NATIVE_INITIAL_BOOTSTRAP_STATE_REFUSED")
+                if (_nginx_systemctl("is-enabled") != (1, b"disabled\\n")
+                        or _nginx_systemctl("is-active") != (3, b"inactive\\n")
+                        or _own_systemctl("is-enabled") != (1, b"disabled\\n")
+                        or _own_systemctl("is-active") != (3, b"inactive\\n")
+                        or _own_service_observation(active=False)["main_pid_observed"] != 0
+                        or _scan_nginx_process_footprint() != "PROCESS_NGINX_NOT_OBSERVED"):
+                    _reject("NATIVE_INITIAL_BOOTSTRAP_STOPPED_REFUSED")
+                _nginx_inactive_vendor_service("almalinux")
+
+            stopped_owner()
+            policy_boundary = _authenticated_loaded_policy_boundary(
+                assets, commit=commit, archive_sha256=archive_sha256,
+                expected_payloads=payloads, expected_receipt=receipt,
+                require_fresh_footprint=False)
+            policy_boundary()
+            directory, chain = _walk(root, ("usr", "libexec", "repocache"), stack, 0)
+            work = Path(stack.enter_context(tempfile.TemporaryDirectory(
+                prefix="repocache-initial-bootstrap-", dir="/var/tmp")))
+            if not _native_workspace_is_root_owned(work) or not _trusted_key(_NATIVE["almalinux"][2]):
+                _reject("NATIVE_INITIAL_BOOTSTRAP_TRUST_REFUSED")
+            package = _candidate_native_identity("almalinux", work)
+            native_digest, binary_digest = _authenticate_candidate_rpm(work, package)
+
+            def executable():
+                _recheck(chain, 0)
+                if (_candidate_native_identity("almalinux", work) != package
+                        or not _trusted_key(_NATIVE["almalinux"][2])
+                        or _placement_file_digest(root, ("usr", "sbin", "nginx"), 0o755,
+                                                  32 * 1024 * 1024) != binary_digest):
+                    _reject("NATIVE_INITIAL_BOOTSTRAP_PACKAGE_CHANGED")
+                return verify_nginx_candidate_receipt(
+                    directory, expected_receipt_sha256=executable_receipt_sha256,
+                    distribution="almalinux", package_identity=package,
+                    native_payload_sha256=native_digest, authenticated_sha256=binary_digest,
+                    release_source_sha=commit, release_archive_sha256=archive_sha256,
+                    dedicated_policy_sha256=policy_sha)
+
+            exact = executable()
+
+            def boundary():
+                stopped_owner()
+                policy_boundary()
+                if executable() != exact:
+                    _reject("NATIVE_INITIAL_BOOTSTRAP_EXECUTABLE_CHANGED")
+
+            boundary()
+            result = _prepare_owned_dedicated_bootstrap_locked(root, state, recheck_owned=boundary)
+            boundary()
+            if (result.get("status") != "OWNED_DEDICATED_BOOTSTRAP_PREPARED"
+                    or result.get("bootstrap_sha256") != hashlib.sha256(_OWNED_BOOTSTRAP_CONFIG).hexdigest()
+                    or result.get("authorizes_nginx_activation") is not False
+                    or result.get("authorizes_catalog_publication") is not False):
+                _reject("NATIVE_INITIAL_BOOTSTRAP_READBACK_REFUSED")
+            return {**result, "executable_receipt_sha256": executable_receipt_sha256,
+                    "authorizes_systemctl": False}
+    except stage.WorkerStageError:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        _reject("NATIVE_INITIAL_BOOTSTRAP_REFUSED")
+
+
 def _stage_authenticated_native_executable_candidate(
     assets: Path, *, commit: str, archive_sha256: str,
     dedicated_selinux: bool = False,
