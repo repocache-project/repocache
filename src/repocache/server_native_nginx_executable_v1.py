@@ -116,10 +116,10 @@ def signed_owned_nginx_policy_candidate() -> dict:
 # the other fields; an odd/changing sequence is an in-progress update.
 # This is continuity evidence, not proof that every effective rule comes
 # from the separately authenticated HLL module.
-def _decode_kernel_policy_status(page) -> bytes:
+def _decode_kernel_policy_status(read_status) -> bytes:
     import struct
-    first = bytes(page[:20])
-    second = bytes(page[:20])
+    first = read_status()
+    second = read_status()
     if len(first) != 20 or first != second:
         _deny("KERNEL_POLICY_STATUS_CHANGED")
     version, sequence, enforcing, policyload, deny_unknown = struct.unpack("=5I", first)
@@ -163,7 +163,6 @@ def _kernel_policy_observation(*, include_policy: bool) -> dict:
     actual loaded kernel policy. Neither is an independent proof of all
     transitive compiler inputs or of equivalence between store and kernel.
     """
-    import mmap
     from contextlib import ExitStack
     from repocache.server_native_installed_storage_v1 import _mount
     from repocache.server_native_egress_candidate_v1 import _current_boot_id
@@ -195,10 +194,15 @@ def _kernel_policy_observation(*, include_policy: bool) -> dict:
                     _deny("KERNEL_POLICY_METADATA_CHANGED")
 
             status_fd, status_info = fixed_leaf("status")
-            page = stack.enter_context(mmap.mmap(
-                status_fd, mmap.PAGESIZE, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ))
+            # selinuxfs provides the same fixed status structure through
+            # read(2). Use positional reads rather than relying on a
+            # pseudo-file's reported size for a Python mmap.
+            def read_status():
+                raw = os.pread(status_fd, 21, 0)
+                return raw
+
             boot = _current_boot_id()
-            before = _decode_kernel_policy_status(page)
+            before = _decode_kernel_policy_status(read_status)
             result = {}
             if include_policy:
                 policy_fd, policy_info = fixed_leaf("policy")
@@ -222,7 +226,7 @@ def _kernel_policy_observation(*, include_policy: bool) -> dict:
                        != _identity(original)[:6]
                     or _kernel_policy_mount(directory) != mount_id
                     or _current_boot_id() != boot
-                    or _decode_kernel_policy_status(page) != before):
+                    or _decode_kernel_policy_status(read_status) != before):
                 _deny("KERNEL_POLICY_STATUS_CHANGED")
             result["kernel_policy_status_sha256"] = hashlib.sha256(
                 b"repocache-selinux-kernel-v1\0" + boot.encode("ascii") + b"\0" + before
