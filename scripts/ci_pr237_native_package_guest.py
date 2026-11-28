@@ -494,7 +494,13 @@ def report(distribution: str) -> None:
             assert hashlib.sha256((STATE / _NAMESPACE_PROFILE_RECEIPT).read_bytes()).hexdigest() == pending["profile_receipt_sha256"]
             loaded = phase("load")
             assert loaded["status"] == "OWNED_DEDICATED_PROFILE_LOADED"
-            assert loaded["profile_loaded"] is True and loaded["daemon_reloaded"] is True
+            # systemd can lazily load the stopped unit with the exact new
+            # drop-in before the explicit load phase. Only reload if needed;
+            # both paths must prove the loaded profile and stopped services.
+            assert loaded["profile_loaded"] is True
+            assert type(loaded["daemon_reloaded"]) is bool
+            print("PASS: loaded initial profile; daemon-reload needed:",
+                  loaded["daemon_reloaded"])
             assert phase("load") == {**loaded, "daemon_reloaded": False}
             boot = phase("boot")
             assert boot["status"] == "NATIVE_EGRESS_BOOT_RECEIPT_VERIFIED"
