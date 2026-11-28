@@ -5181,10 +5181,15 @@ def test_committed_rollover_pin_refusal_precedes_namespace_effect(monkeypatch, p
     assert calls == ["state", "owner", "state"]
 
 
-@pytest.mark.parametrize("fault", ["none", "missing-history", "foreign-history", "wrong-current",
-                                    "wal", "orphan", "rules", "drift", "history-drift"])
-def test_retained_rolled_committed_selection_reconstructs_from_real_protected_bytes(
-        filesystem, monkeypatch, fault):
+@pytest.mark.parametrize("initial,fault", [
+    *[(False, fault) for fault in ("none", "missing-history", "foreign-history", "wrong-current",
+                                    "wal", "orphan", "rules", "drift", "history-drift")],
+    *[(True, fault) for fault in ("none", "published", "missing-claim", "claim-drift",
+                                   "wrong-current", "rules", "drift", "history-drift",
+                                   "foreign-catalog", "orphan")],
+])
+def test_retained_rolled_selection_reconstructs_from_real_protected_bytes(
+        filesystem, monkeypatch, initial, fault):
     """Real retained resources and history; only kernel namespace IO simulated."""
     from contextlib import contextmanager
     from types import SimpleNamespace
@@ -5201,7 +5206,24 @@ def test_retained_rolled_committed_selection_reconstructs_from_real_protected_by
     resources = {V2_STATE: raw, native._OWNED_MAIN: main, native._INCLUDE: include,
                  native._CATALOG: catalog,
                  native._OWNED_MANIFEST: native._owned_manifest_for(raw, main, include, catalog)}
-    paths = _owned_fixture_paths(filesystem, resources)
+    current = ({**resources, native._CATALOG: None}
+               if initial and fault not in ("published", "foreign-catalog") else resources)
+    paths = _owned_fixture_paths(filesystem, current)
+    if initial:
+        wal = native._owned_wal_record(_owned_bootstrap_resources(), resources, live=True)
+        (state / native._OWNED_WAL).write_bytes(wal)
+        (state / native._OWNED_WAL).chmod(0o600)
+        if fault != "missing-claim":
+            (state / native._DEDICATED_WORKER_CLAIM).touch(mode=0o600)
+        if fault == "foreign-catalog":
+            paths[native._CATALOG].write_bytes(b"foreign")
+        # The read-only selection is not placement authorization. The signed
+        # bridge checks the complete claim against authenticated receipt bytes.
+        label = native._DEDICATED_PUBLIC_CONTEXT + b"\0"
+        monkeypatch.setattr(os, "listxattr", lambda fd: ["security.selinux"])
+        monkeypatch.setattr(os, "getxattr", lambda fd, name: label)
+        monkeypatch.setattr(native._Labels, "_command", staticmethod(lambda *a: b"Enforcing"))
+        monkeypatch.setattr(native, "_dedicated_readonly_tls_labels", lambda *a: ("tls",))
     plan = native._owned_boot_egress_plan(resources, distribution="almalinux", worker_uid=987)
     old_boot = "11111111-1111-1111-1111-111111111111"
     current_boot = "22222222-2222-2222-2222-222222222222"
@@ -5248,24 +5270,29 @@ def test_retained_rolled_committed_selection_reconstructs_from_real_protected_by
             paths[native._OWNED_MAIN].write_bytes(b"foreign")
         elif fault == "history-drift":
             place(history_path, b"foreign")
+        elif fault == "claim-drift":
+            (state / native._DEDICATED_WORKER_CLAIM).unlink()
         return "" if fault == "rules" else plan["nft_candidate"]
     monkeypatch.setattr(egress, "_read_namespace_rules", rules)
     with native._locked(rootfd, 0) as statefd:
         def invoke():
-            return native._retained_rolled_committed_dedicated_pins_locked(rootfd, statefd)
-        if fault == "none":
+            select = (native._retained_rolled_dedicated_recovery_pins_locked if initial
+                      else native._retained_rolled_committed_dedicated_pins_locked)
+            return select(rootfd, statefd)
+        if fault in ("none", "published"):
             assert invoke() == {
                 "profile_receipt_sha256": "a"*64, "executable_receipt_sha256": "b"*64,
                 "boot_receipt_sha256": hashlib.sha256(receipt_path.read_bytes()).hexdigest(),
-                "generation_manifest_sha256": plan["generation_manifest_sha256"]}
+                "generation_manifest_sha256": plan["generation_manifest_sha256"],
+                **({"wal_sha256": hashlib.sha256(wal).hexdigest()} if initial else {})}
             assert observed == [17, 17]
         else:
             with pytest.raises((native.NativeV2TransactionError, egress.NativeEgressCandidateError)):
                 invoke()
     assert not events
-    if fault != "drift":
-        assert _fixture_resource_bytes(paths) == resources
-    if fault != "history-drift":
+    if fault not in ("drift", "foreign-catalog"):
+        assert _fixture_resource_bytes(paths) == current
+    if fault not in ("history-drift", "claim-drift"):
         assert {p.name: p.read_bytes() for p in state.iterdir()} == before
 
 

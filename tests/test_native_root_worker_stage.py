@@ -1365,9 +1365,12 @@ def test_initial_installer_bridge_pins_proposal_and_stopped_result(monkeypatch, 
     assert calls == (["child"] if fault in ("stage", "restore", "authority", "child", "late-kernel") else [])
 
 
-@pytest.mark.parametrize("action", ["profile", "load", "boot", "boot-resume", "boot-rollover",
-                                    "storage", "runtime", "start", "finish"])
-@pytest.mark.parametrize("fault", ["none", "wal", "manifest", "child-report", "claim", "policy", "kernel-drift", "late-kernel"])
+@pytest.mark.parametrize("action,fault", [
+    *[(action, fault) for action in ("profile", "load", "boot", "boot-resume", "boot-rollover",
+                                    "storage", "runtime", "start", "finish")
+      for fault in ("none", "wal", "manifest", "child-report", "claim", "policy", "kernel-drift", "late-kernel")],
+    ("finish", "rolled"), ("finish", "rolled-changed"), ("start", "rolled-invalid"),
+])
 def test_initial_pending_installer_pins_phase_and_successor(monkeypatch, tmp_path, action, fault):
     from contextlib import contextmanager
     from types import SimpleNamespace
@@ -1501,14 +1504,23 @@ def test_initial_pending_installer_pins_phase_and_successor(monkeypatch, tmp_pat
     elif fault == "manifest":
         pins["generation_manifest_sha256"] = "0"*64
     def invoke():
+        if fault.startswith("rolled"):
+            def select(root, fd):
+                assert locked
+                return {**pins, **({"wal_sha256": "0"*64} if fault == "rolled-changed" else {})}
+            monkeypatch.setattr(tx, "_retained_rolled_dedicated_recovery_pins_locked", select)
+            return install._authenticated_prepared_dedicated_bridge(
+                tmp_path, commit="a"*40, archive_sha256="b"*64, recovery_pins=None,
+                initial_pending_action=action, start=action == "start",
+                expected_rolled_pins=pins)
         return install._authenticated_initial_dedicated_pending(
             tmp_path, commit="a"*40, archive_sha256="b"*64, action=action, recovery_pins=pins)
-    if fault == "none":
+    if fault in ("none", "rolled"):
         assert invoke()["wal_sha256"] == pins["wal_sha256"]
     else:
         with pytest.raises(stage.WorkerStageError):
             invoke()
-    assert calls == ([action] if fault in ("none", "child-report", "late-kernel") else [])
+    assert calls == ([action] if fault in ("none", "child-report", "late-kernel", "rolled") else [])
 
 @pytest.mark.skipif(os.geteuid() != 0, reason="requires disposable root-owned workspace")
 @pytest.mark.parametrize("fault", [

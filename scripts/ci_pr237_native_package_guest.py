@@ -765,7 +765,8 @@ def report(distribution: str) -> None:
             raise AssertionError("Foreign initial finish pin accepted")
         withdrawn(active=True)
         assert https_catalog().startswith(b"HTTP/1.1 404 ")
-        finished = phase_action("finish")
+        finished = native.activate_authenticated_native_nginx(assets, **pins)
+        assert finished["nginx_active_verified"] and not finished["nginx_enabled_verified"]
         assert finished["status"] == "OWNED_DEDICATED_INITIAL_WAL_COMMIT_OBSERVED"
         assert finished["generation"] == 1 and finished["catalog_observed"] is True
         assert finished["recovery_required"] is False and not wal.exists()
