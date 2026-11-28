@@ -111,6 +111,129 @@ def signed_owned_nginx_policy_candidate() -> dict:
         _deny("SIGNED_POLICY_SOURCE_UNAVAILABLE")
 
 
+# Linux SELinux status page v1: five native-endian u32 values.
+# The supported native hosts are x86_64. Read the sequence twice around
+# the other fields; an odd/changing sequence is an in-progress update.
+# This is continuity evidence, not proof that every effective rule comes
+# from the separately authenticated HLL module.
+def _decode_kernel_policy_status(page) -> bytes:
+    import struct
+    first = bytes(page[:20])
+    second = bytes(page[:20])
+    if len(first) != 20 or first != second:
+        _deny("KERNEL_POLICY_STATUS_CHANGED")
+    version, sequence, enforcing, policyload, deny_unknown = struct.unpack("=5I", first)
+    if version != 1 or sequence & 1 or enforcing != 1 or deny_unknown not in (0, 1):
+        _deny("KERNEL_POLICY_STATUS_REFUSED")
+    return first
+
+
+def _kernel_policy_mount(directory):
+    """Require the genuine fixed SELinux filesystem, not a bind of another tree."""
+    from repocache.server_native_installed_storage_v1 import _mount
+    mount_id = _mount(directory)
+    with open("/proc/self/mountinfo", "rb") as stream:
+        raw = stream.read(4 * 1024 * 1024 + 1)
+    if not 0 < len(raw) <= 4 * 1024 * 1024:
+        _deny("KERNEL_POLICY_MOUNT_REFUSED")
+    matches = []
+    for line in raw.splitlines():
+        fields = line.split()
+        if fields and fields[0] == mount_id.encode("ascii"):
+            matches.append(fields)
+    if len(matches) != 1:
+        _deny("KERNEL_POLICY_MOUNT_REFUSED")
+    fields = matches[0]
+    try:
+        separator = fields.index(b"-")
+    except ValueError:
+        _deny("KERNEL_POLICY_MOUNT_REFUSED")
+    if (separator < 6 or len(fields) < separator + 4
+            or fields[3:5] != [b"/", b"/sys/fs/selinux"]
+            or fields[separator + 1] != b"selinuxfs"):
+        _deny("KERNEL_POLICY_MOUNT_REFUSED")
+    return mount_id
+
+
+def _kernel_policy_observation(*, include_policy: bool) -> dict:
+    """Read fixed selinuxfs objects; no policy effects or arbitrary path input.
+
+    The status pin includes the boot UUID and sequence, including enforcing
+    changes and policy reloads. The binary pin additionally observes the
+    actual loaded kernel policy. Neither is an independent proof of all
+    transitive compiler inputs or of equivalence between store and kernel.
+    """
+    import mmap
+    from contextlib import ExitStack
+    from repocache.server_native_installed_storage_v1 import _mount
+    from repocache.server_native_egress_candidate_v1 import _current_boot_id
+    if (type(include_policy) is not bool or os.uname().machine != "x86_64"
+            or os.getresuid() != (0, 0, 0) or os.getresgid() != (0, 0, 0)):
+        _deny("KERNEL_POLICY_CONTEXT_REFUSED")
+    try:
+        with ExitStack() as stack:
+            directory = os.open("/sys/fs/selinux", _READ | os.O_DIRECTORY)
+            stack.callback(os.close, directory)
+            mount_id = _kernel_policy_mount(directory)
+            original = os.fstat(directory)
+
+            def fixed_leaf(name):
+                fd = os.open(name, _READ, dir_fd=directory)
+                stack.callback(os.close, fd)
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                        or info.st_gid != 0 or info.st_mode & 0o022
+                        or _mount(fd) != mount_id):
+                    _deny("KERNEL_POLICY_METADATA_REFUSED")
+                return fd, info
+
+            def verify_leaf(name, fd, before):
+                if (_identity(os.fstat(fd))[:6] != _identity(before)[:6]
+                        or _identity(os.stat(name, dir_fd=directory,
+                                             follow_symlinks=False))[:6] != _identity(before)[:6]
+                        or _mount(fd) != mount_id):
+                    _deny("KERNEL_POLICY_METADATA_CHANGED")
+
+            status_fd, status_info = fixed_leaf("status")
+            page = stack.enter_context(mmap.mmap(
+                status_fd, mmap.PAGESIZE, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ))
+            boot = _current_boot_id()
+            before = _decode_kernel_policy_status(page)
+            result = {}
+            if include_policy:
+                policy_fd, policy_info = fixed_leaf("policy")
+                digest = hashlib.sha256()
+                count = 0
+                while True:
+                    block = os.read(policy_fd, 65536)
+                    if not block:
+                        break
+                    count += len(block)
+                    if count > 64 * 1024 * 1024:
+                        _deny("KERNEL_POLICY_SIZE_REFUSED")
+                    digest.update(block)
+                if count == 0 or (policy_info.st_size and count != policy_info.st_size):
+                    _deny("KERNEL_POLICY_SIZE_REFUSED")
+                verify_leaf("policy", policy_fd, policy_info)
+                result["kernel_policy_sha256"] = digest.hexdigest()
+            verify_leaf("status", status_fd, status_info)
+            if (_identity(os.fstat(directory))[:6] != _identity(original)[:6]
+                    or _identity(os.stat("/sys/fs/selinux", follow_symlinks=False))[:6]
+                       != _identity(original)[:6]
+                    or _kernel_policy_mount(directory) != mount_id
+                    or _current_boot_id() != boot
+                    or _decode_kernel_policy_status(page) != before):
+                _deny("KERNEL_POLICY_STATUS_CHANGED")
+            result["kernel_policy_status_sha256"] = hashlib.sha256(
+                b"repocache-selinux-kernel-v1\0" + boot.encode("ascii") + b"\0" + before
+            ).hexdigest()
+            return result
+    except NativeExecutableCandidateError:
+        raise
+    except (OSError, ValueError, TypeError, OverflowError):
+        _deny("KERNEL_POLICY_OBSERVATION_REFUSED")
+
+
 def _verify_dedicated_label(fd):
     raw = os.getxattr(fd, "security.selinux")
     if raw not in (_EXEC_CONTEXT, _EXEC_CONTEXT + b"\0"):
