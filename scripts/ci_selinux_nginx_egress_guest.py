@@ -209,21 +209,29 @@ def authenticated_policy(*, include_unit=False):
     return result
 
 
-def authenticated_fixed_policy():
-    """Return the exact signed policy embedded in the verified installed zip."""
+def authenticated_fixed_policy(*, before_worker_placement=False):
+    """Return exact signed policy; normally also require the installed zip."""
     guard()
     sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src"),
                     str(Path(__file__).resolve().parents[1])]
     from scripts import stage_native_root_worker as stage
     root = Path("/root/pr237-synthetic-fixture")
     pins = json.loads((root / "pins.json").read_bytes())
-    release = stage.verify_installed_worker(root / "assets", **pins)
-    assert release["publisher_key_id"] == "pr237-synthetic"
-    # The release can be authenticated before worker placement. Require
-    # exact agreement with the separately observed installed archive.
     payloads, receipt = stage._authenticated_payloads(root / "assets", **pins, system=None)
-    assert {**receipt, "status": "AUTHENTICATED_WORKER_FILES_MATCH"} == release
+    assert receipt["publisher_key_id"] == "pr237-synthetic"
     source_policy = stage._signed_owned_policy_from_worker(payloads[stage.WORKER])
+    if before_worker_placement:
+        # Only the fresh disposable guest may use archive bytes before
+        # installed-worker readback. It must not replace any existing worker.
+        for path in ("/var/lib/repocache", "/usr/libexec/repocache", "/etc/nginx",
+                     "/usr/sbin/nginx", "/etc/systemd/system/repocache-control.service",
+                     "/etc/systemd/system/repocache-control.socket",
+                     "/etc/systemd/system/repocache-nginx.service"):
+            assert not os.path.lexists(path)
+        return source_policy["policy_bytes"], {
+            key: value for key, value in source_policy.items() if key != "policy_bytes"}
+    release = stage.verify_installed_worker(root / "assets", **pins)
+    assert {**receipt, "status": "AUTHENTICATED_WORKER_FILES_MATCH"} == release
     code = r"""
 import json,sys,zipimport
 sys.path.insert(0, "/usr/libexec/repocache/server-control-worker")
@@ -278,17 +286,23 @@ def verify_fixed_loaded_policy(expected_sha256):
     return expected_sha256
 
 
-def load_fixed_candidate_policy():
+def load_fixed_candidate_policy(*, before_worker_placement=False):
     """Guarded VM-only module installation; retain it through reboot proof."""
     guard()
-    raw, report = authenticated_fixed_policy()
+    raw, report = authenticated_fixed_policy(before_worker_placement=before_worker_placement)
     before = installed_modules()
     before_full = _fixed_policy_inventory()
     assert FIXED_MODULE not in {row[1] for row in before_full}
     assert FIXED_MODULE not in {line.split()[0] for line in before.splitlines() if line}
     booleans = command("/usr/sbin/getsebool", "-a").stdout
-    vendor = (VENDOR.stat().st_ino, hashlib.sha256(VENDOR.read_bytes()).hexdigest(),
-              os.getxattr(VENDOR, "security.selinux"))
+    def vendor_identity():
+        if before_worker_placement:
+            assert not os.path.lexists(VENDOR) and not os.path.lexists("/etc/nginx")
+            return None
+        return (VENDOR.stat().st_ino, hashlib.sha256(VENDOR.read_bytes()).hexdigest(),
+                os.getxattr(VENDOR, "security.selinux"))
+
+    vendor = vendor_identity()
     from scripts import install_native_root_worker as native
     root = Path("/root/pr237-synthetic-fixture")
     pins = json.loads((root / "pins.json").read_bytes())
@@ -342,8 +356,7 @@ def load_fixed_candidate_policy():
     assert {line for line in after.splitlines() if line.split() and
             line.split()[0] != FIXED_MODULE} == set(before.splitlines())
     assert command("/usr/sbin/getsebool", "-a").stdout == booleans
-    assert vendor == (VENDOR.stat().st_ino, hashlib.sha256(VENDOR.read_bytes()).hexdigest(),
-                      os.getxattr(VENDOR, "security.selinux"))
+    assert vendor == vendor_identity()
     guard()
     print("PASS: compiled authenticated dedicated policy; only dedicated module added in disposable guest", flush=True)
     print("PASS: exact compiled HLL module readback and foreign digest refusal; single enabled priority", flush=True)

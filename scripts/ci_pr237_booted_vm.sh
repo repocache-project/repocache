@@ -26,7 +26,8 @@ set_stage() {
   printf 'VM phase START %s\n' "$stage"
 }
 scenario="${PR237_SCENARIO:-smoke}"
-case "$scenario" in smoke|native-installer|native-package-interruption|native-lifecycle|native-activation) ;; *) echo 'Invalid VM scenario' >&2; exit 2;; esac
+case "$scenario" in smoke|native-installer|native-package-interruption|native-lifecycle|native-activation|native-dedicated-fresh) ;; *) echo 'Invalid VM scenario' >&2; exit 2;; esac
+if test "$scenario" = native-dedicated-fresh; then test "$PR237_PLATFORM" = almalinux10; fi
 accel=unknown
 sha="$(git rev-parse HEAD)"
 finish() {
@@ -81,7 +82,7 @@ set_stage runner-probe
 ci_qemu_select "$out"
 vm_cpus=2
 vm_ram=3072
-if test "$scenario" = native-activation; then
+if test "$scenario" = native-activation || test "$scenario" = native-dedicated-fresh; then
   ci_qemu_resources "$(nproc)" "$(awk '/^MemAvailable:/ {print $2; exit}' /proc/meminfo)" "$accel" "$PR237_PLATFORM"
 fi
 printf 'VM resources: %s vCPU, %s MiB\n' "$vm_cpus" "$vm_ram" | tee -a "$out/runner.txt"
@@ -181,10 +182,10 @@ scp -i "$tmp/id_ed25519" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-n
   -o "UserKnownHostsFile=$tmp/known_hosts" -o LogLevel=ERROR \
   -P 2222 "$tmp/source.tar.gz" pr237ci@127.0.0.1:source.tar.gz
 sshguest 'mkdir -p ~/source && tar -xf ~/source.tar.gz -C ~/source'
-if test "$scenario" = native-installer || test "$scenario" = native-package-interruption || test "$scenario" = native-lifecycle || test "$scenario" = native-activation; then
+if test "$scenario" = native-installer || test "$scenario" = native-package-interruption || test "$scenario" = native-lifecycle || test "$scenario" = native-activation || test "$scenario" = native-dedicated-fresh; then
   set_stage prepare-fresh-native-installer-guest
   installer_phase=prepare-installer
-  if test "$scenario" = native-activation && test "$PR237_PLATFORM" = almalinux10; then
+  if { test "$scenario" = native-activation || test "$scenario" = native-dedicated-fresh; } && test "$PR237_PLATFORM" = almalinux10; then
     installer_phase=prepare-installer-activation
   fi
   sshguest "sudo bash /home/pr237ci/source/scripts/ci_pr237_guest.sh '$PR237_PLATFORM' '$installer_phase'" > "$out/installer-prerequisites.txt" 2>&1 || { cat "$out/installer-prerequisites.txt"; exit 1; }
@@ -193,6 +194,8 @@ if test "$scenario" = native-installer || test "$scenario" = native-package-inte
   policy_option=
   if test "$scenario" = native-activation && test "$PR237_PLATFORM" = almalinux10; then
     policy_option=--isolated-selinux-policy
+  elif test "$scenario" = native-dedicated-fresh; then
+    policy_option=--fresh-dedicated-policy
   fi
   sshguest "sudo /usr/bin/python3 -B /home/pr237ci/source/scripts/ci_pr237_synthetic_worker_guest.py /home/pr237ci/combined '$combined_sha' $policy_option" > "$out/synthetic-installed-worker.txt" 2>&1 || { cat "$out/synthetic-installed-worker.txt"; exit 1; }
   if test "$scenario" = native-package-interruption; then
@@ -211,6 +214,18 @@ if test "$scenario" = native-installer || test "$scenario" = native-package-inte
   fi
   set_stage real-native-package-install-through-signed-worker
   sshguest "sudo /usr/bin/python3 -B /home/pr237ci/source/scripts/ci_pr237_native_package_guest.py '$PR237_PLATFORM_ID' install" > "$out/native-install.txt" 2>&1 || { cat "$out/native-install.txt"; exit 1; }
+  if test "$scenario" = native-dedicated-fresh; then
+    set_stage fresh-dedicated-package-reboot
+    sshguest 'sudo systemctl reboot' >/dev/null 2>&1 || true
+    waitssh "$boot_before"
+    boot_after="$(sshguest 'cat /proc/sys/kernel/random/boot_id')"
+    test "$boot_after" != "$boot_before"
+    printf 'before=%s\nafter=%s\n' "$boot_before" "$boot_after" > "$out/dedicated-fresh-reboot-ids.txt"
+    set_stage fresh-dedicated-after-reboot
+    sshguest "sudo /usr/bin/python3 -B /home/pr237ci/source/scripts/ci_pr237_native_package_guest.py almalinux after" > "$out/native-install-after-reboot.txt" 2>&1 || { cat "$out/native-install-after-reboot.txt"; exit 1; }
+    set_stage complete
+    exit 0
+  fi
   if test "$scenario" = native-activation; then
     isolated_selinux_result=0
     if test "$PR237_PLATFORM" = almalinux10; then

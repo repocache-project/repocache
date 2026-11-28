@@ -2181,3 +2181,18 @@ The ordinary Debian and legacy receipt allowlists remain unchanged.
 This is a private refusal-only composition: it does not authenticate
 the release or policy independently, perform package effects or enable
 actual-root dedicated placement.
+
+The private fresh AlmaLinux worker placement now independently reauthenticates
+the release, matches the exact top-level signed native tool payloads, compiles
+the signed policy again and verifies the enabled priority-400 stored HLL
+against those compiled bytes. It repeats the tool, stored-module, host and
+fresh NGINX footprint checks around placement. Digest-only actual-root
+placement is still refused. The private entry requires the exact already
+loaded module; it cannot install policy or activate a service and makes no
+claim of full transitive toolchain or effective kernel-policy attestation.
+A separate fresh disposable enforcing VM loads the synthetic signed policy
+under the existing test guard before worker placement, exercises negative
+signature and missing-policy refusal, repeated placement, legacy refusal,
+real DNF installation and post-reboot readback. The existing legacy and
+activation campaigns remain unchanged in scope. Full initial-generation
+service activation and finalization remain to be demonstrated.
