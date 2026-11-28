@@ -4725,6 +4725,7 @@ def _installed_dedicated_lifecycle(pins: dict, *, prepare: bool, start: bool = F
     import zipimport
     from repocache.server_native_nginx_executable_v1 import (
         signed_owned_nginx_policy_candidate, verify_nginx_candidate_receipt,
+        _kernel_policy_observation,
     )
     from repocache.server_native_nginx_effective_unit_v1 import (
         _signed_owned_unit_bytes, _stage_namespace_dropin_under_lock,
@@ -4769,6 +4770,11 @@ def _installed_dedicated_lifecycle(pins: dict, *, prepare: bool, start: bool = F
         digests.add("boot_receipt_sha256")
     if initial_pending:
         digests.update(("wal_sha256", "generation_manifest_sha256"))
+    kernel_fields = {"kernel_policy_sha256", "kernel_policy_status_sha256"}
+    if type(pins) is dict and kernel_fields & set(pins):
+        digests.update(kernel_fields)
+    if initial_action is not None or initial_pending:
+        digests.update(kernel_fields)
     if (type(prepare) is not bool or type(start) is not bool or type(rollover) is not bool
             or type(pending_prepare) is not bool or (pending_prepare and not prepare)
             or type(resume_boot) is not bool or (resume_boot and (not prepare or rollover))
@@ -4817,8 +4823,27 @@ def _installed_dedicated_lifecycle(pins: dict, *, prepare: bool, start: bool = F
             _deny("OWNED_DEDICATED_INSTALLER_PLACEMENT_REFUSED")
 
         claimed = _DEDICATED_WORKER_CLAIM in os.listdir(state)
+        requires_kernel = claimed or initial_action is not None or initial_pending
+        if (kernel_fields <= set(pins)) is not requires_kernel:
+            _deny("OWNED_DEDICATED_INSTALLER_POLICY_REFUSED")
+
+        def verify_kernel_policy(*, include_policy=False):
+            if not requires_kernel:
+                return
+            expected = {key: pins[key] for key in (
+                kernel_fields if include_policy else {"kernel_policy_status_sha256"})}
+            try:
+                if _kernel_policy_observation(include_policy=include_policy) != expected:
+                    _deny("OWNED_DEDICATED_INSTALLER_POLICY_CHANGED")
+            except NativeV2TransactionError:
+                raise
+            except (OSError, ValueError, TypeError):
+                _deny("OWNED_DEDICATED_INSTALLER_POLICY_REFUSED")
+
+        verify_kernel_policy(include_policy=True)
 
         def placement():
+            verify_kernel_policy()
             _recheck(chain, 0)
             if initial_action is not None or initial_pending or claimed:
                 try:
@@ -4853,6 +4878,7 @@ def _installed_dedicated_lifecycle(pins: dict, *, prepare: bool, start: bool = F
                                       32 * 1024 * 1024) != pins["binary_sha256"]:
                 _deny("OWNED_DEDICATED_INSTALLER_PACKAGE_REFUSED")
             _recheck(chain, 0)
+            verify_kernel_policy()
 
         def package():
             result = subprocess.run(

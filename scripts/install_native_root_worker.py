@@ -2674,6 +2674,8 @@ def _authenticated_prepared_dedicated_bridge(
     initial_action: str | None = None,
     initial_pending_action: str | None = None,
 ) -> dict:
+    from repocache.server_native_nginx_executable_v1 import _kernel_policy_observation
+
     initial_pending = initial_pending_action is not None
     if initial_pending:
         flags = dict(prepare=prepare, start=start, rollover=rollover,
@@ -2754,6 +2756,26 @@ def _authenticated_prepared_dedicated_bridge(
         _reject("NATIVE_SIGNED_CONFIG_UNEXPECTED")
     expected = stage._json_line(receipt)
     placement_sha = hashlib.sha256(expected).hexdigest()
+    kernel_pins = {}
+    policy_boundary = None
+
+    def verify_kernel_policy(*, establish=False):
+        try:
+            before = _kernel_policy_observation(include_policy=False)
+            policy_boundary()
+            observed = _kernel_policy_observation(include_policy=True)
+            if (set(observed) != {"kernel_policy_sha256", "kernel_policy_status_sha256"}
+                    or any(type(value) is not str or signatures.HEX64.fullmatch(value) is None
+                           for value in observed.values())
+                    or before != {"kernel_policy_status_sha256": observed["kernel_policy_status_sha256"]}
+                    or (not establish and observed != kernel_pins)):
+                _reject("NATIVE_DEDICATED_KERNEL_POLICY_CHANGED")
+            return observed
+        except stage.WorkerStageError:
+            raise
+        except (OSError, ValueError, TypeError, KeyError):
+            _reject("NATIVE_DEDICATED_KERNEL_POLICY_REFUSED")
+
     root = os.open("/", stage._DIRECTORY)
     try:
         with _locked(root, 0, allow_native_package_parent_changes=True) as state:
@@ -2859,6 +2881,13 @@ def _authenticated_prepared_dedicated_bridge(
             stage._audit_worker_files(Path("/"), payloads)
             if initial_action is not None or initial_pending or claimed:
                 _require_completed_dedicated_claim(root, state, placement_sha)
+                policy_boundary = _authenticated_loaded_policy_boundary(
+                    assets, commit=commit, archive_sha256=archive_sha256,
+                    expected_payloads=payloads, expected_receipt=receipt,
+                    require_fresh_footprint=False)
+                kernel_pins = verify_kernel_policy(establish=True)
+                _require_completed_dedicated_claim(root, state, placement_sha)
+                stage._audit_worker_files(Path("/"), payloads)
     finally:
         os.close(root)
     # No protected resource changed before releasing the first lock.
@@ -2867,8 +2896,12 @@ def _authenticated_prepared_dedicated_bridge(
                 worker_sha256=hashlib.sha256(payloads[stage.WORKER]).hexdigest(),
                 placement_sha256=placement_sha, package_identity=package,
                 native_payload_sha256=native_digest, binary_sha256=binary_digest,
-                **recovery_pins)
+                **recovery_pins, **kernel_pins)
     try:
+        if kernel_pins:
+            if _kernel_policy_observation(include_policy=False) != {
+                    "kernel_policy_status_sha256": kernel_pins["kernel_policy_status_sha256"]}:
+                _reject("NATIVE_DEDICATED_KERNEL_POLICY_CHANGED")
         result = subprocess.run(
             ("/usr/bin/python3", "-IS", "-B", "-c",
              _DEDICATED_INITIAL_PENDING_CHILDREN[initial_pending_action] if initial_pending else
@@ -2903,6 +2936,8 @@ def _authenticated_prepared_dedicated_bridge(
                     if code in _AUDIT_FAILURE_CODES:
                         print(prefix.decode("ascii") + code, file=sys.stderr)
             _reject("NATIVE_DEDICATED_RECOVERY_CHILD_REFUSED")
+        if kernel_pins:
+            verify_kernel_policy()
         report = json.loads(result.stdout)
         if type(report) is not dict:
             _reject("NATIVE_DEDICATED_RECOVERY_CHILD_REFUSED")
