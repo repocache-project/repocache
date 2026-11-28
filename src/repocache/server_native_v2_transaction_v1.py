@@ -295,6 +295,8 @@ _AUDIT_FAILURE_CODES = frozenset({
     "NATIVE_V2_OWNED_DEDICATED_RECOVERY_MASTER_CHANGED",
     "NATIVE_V2_OWNED_DEDICATED_INSTALLER_PIN_REFUSED",
     "NATIVE_V2_OWNED_DEDICATED_INSTALLER_PLACEMENT_REFUSED",
+    "NATIVE_V2_OWNED_DEDICATED_INSTALLER_POLICY_REFUSED",
+    "NATIVE_V2_OWNED_DEDICATED_INSTALLER_POLICY_CHANGED",
     "NATIVE_V2_OWNED_DEDICATED_INSTALLER_PACKAGE_REFUSED",
     "NATIVE_V2_OWNED_DEDICATED_INSTALLER_PROFILE_REFUSED",
     "NATIVE_V2_OWNED_DEDICATED_INSTALLER_BOOT_REFUSED",
@@ -4314,6 +4316,7 @@ def _finish_owned_prepared_wal_dedicated_locked(
                 # Recheck durable authority and the unchanged private targets;
                 # the full runtime proof runs immediately before and after.
                 def publish_boundary():
+                    recheck_authenticated_owner()
                     _owned_live_guard(state, nginx, public, check_layout,
                                       expected_wal, expected)
                     if (_owned_initial_private_targets_proof(state, expected, initial_labels)
@@ -4322,6 +4325,7 @@ def _finish_owned_prepared_wal_dedicated_locked(
                                 nginx, public, catalog_present=False) != config_identity
                             or set(os.listdir(public)) - {_OWNED_STAGES[_CATALOG]}):
                         _deny("OWNED_DEDICATED_FINISH_CONFIG_CHANGED")
+                    recheck_authenticated_owner()
                 catalog_identity = _write_dedicated_public_leaf(
                     public, _CATALOG, None, old[_CATALOG], recheck=publish_boundary)
                 expected[_CATALOG] = old[_CATALOG]

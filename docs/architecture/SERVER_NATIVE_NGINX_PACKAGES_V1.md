@@ -2207,3 +2207,27 @@ fresh VM extension tests the fixed labels, exact repeat and withdrawn catalog
 after actual DNF and reboot. No CLI, service start, policy load, TLS generation,
 or catalog publication is granted by this phase. Native acceptance of the
 extension remains required.
+
+The claimed installed dedicated phase bridge now reauthenticates the stored
+compiled policy and the fixed top-level native tool payloads before dispatch.
+It independently observes the loaded kernel policy bytes from the fixed
+SELinux filesystem and binds a bounded stable enforcing status observation
+to the current boot UUID. Both digest pins are private to the authenticated
+installer/installed-worker handoff; they are not accepted from an operator,
+socket peer or public CLI. The signed worker checks the actual kernel policy
+on entry and the boot/status sequence at retained ownership boundaries,
+including initial catalog publication. The parent reobserves the stored
+module, kernel bytes and status on successful return. These are continuity
+checks, not a global policy lock or a proof that the store and every
+effective kernel rule are equivalent. No policy loading or signing
+authority is granted. On drift, the affected operation fails closed;
+a pending WAL remains subject to its exact recovery rules.
+
+The fresh dedicated enforcing-VM campaign is extended from stopped
+generation-one rollback to real profile placement and manager reload,
+boot namespace and receipt preparation, a distinct kernel reboot and
+rollover, storage and runtime preparation, start with the catalog absent,
+then verified TLS 404-to-200 finalization and an exact active-service
+repeat. Routes remain disabled and the vendor unit remains stopped.
+This extension requires native execution before any operational acceptance
+claim; full active repository and final publisher acceptance remain separate.

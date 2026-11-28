@@ -781,7 +781,9 @@ def report(distribution: str) -> None:
         assert again["nginx_active_verified"] and not again["nginx_enabled_verified"]
         assert not again["enablement_changed"]
         assert [(digest(path), path.stat().st_ino, path.stat().st_mtime_ns) for path in tracked] == before
-        assert https_catalog().split(b"\r\n\r\n", 1)[1] == response.split(b"\r\n\r\n", 1)[1]
+        repeated = https_catalog()
+        assert repeated.startswith(b"HTTP/1.1 200 ")
+        assert repeated.split(b"\r\n\r\n", 1)[1] == response.split(b"\r\n\r\n", 1)[1]
         assert not wal.exists()
         assert run("/usr/bin/systemctl", "is-active", "nginx.service").returncode == 3
         assert _kernel_policy_observation(include_policy=True) == kernel
