@@ -689,8 +689,8 @@ def _authenticated_loaded_policy_boundary(
     """Bind fresh placement to a real signed release and loaded fixed module.
 
     The caller is a trusted standalone root installer, not a socket or CLI
-    request. This checks the signed source compilation, fixed native tool
-    payloads and stored HLL identity. It neither installs policy nor attests
+    request. This checks the signed source compilation, distro-owned native
+    tools and stored HLL identity. It neither installs policy nor attests
     the full effective kernel policy or all transitive toolchain files.
     """
     if type(require_fresh_footprint) is not bool or _native_distro() != "almalinux":
@@ -725,15 +725,8 @@ def _authenticated_loaded_policy_boundary(
 
     if require_fresh_footprint:
         fresh_footprint()
-    snapshot = _fixed_policy_tool_snapshot()
-    proof = _authenticate_fixed_policy_tools()
-    packages = proof.get("packages")
-    if (proof.get("native_fixed_tool_payloads_verified") is not True
-            or type(packages) is not dict or set(packages) != _FIXED_POLICY_PACKAGES
-            or set(snapshot) != _FIXED_POLICY_PACKAGES
-            or any(type(packages[p]) is not dict
-                   or packages[p].get("file_sha256") != snapshot[p][1] for p in packages)
-            or _fixed_policy_tool_snapshot() != snapshot):
+    snapshot = _require_fixed_policy_tools()
+    if set(snapshot) != _FIXED_POLICY_PACKAGES:
         _reject("DEDICATED_POLICY_NATIVE_TOOL_CHANGED")
     compiled, report = _compile_authenticated_fixed_dedicated_policy(
         assets, commit=commit, archive_sha256=archive_sha256)
@@ -976,12 +969,9 @@ def _fixed_alma_rpm_identity(package: str, identity: str) -> None:
 
 
 def _fixed_alma_rpm_inventory_limit(package: str) -> int:
-    # The development policy RPM contains a much larger interface/macro
-    # manifest than the ordinary executable RPMs. This exception is only
-    # for a fixed, independently signature-verified RPM file inventory.
-    if type(package) is not str or package not in _FIXED_ALMA_RPM_MEMBERS:
+    if package != "nginx-core":
         _reject("NATIVE_EXECUTABLE_RPM_MEMBER_REFUSED")
-    return 4 * 1024 * 1024 if package == "selinux-policy-devel" else 64 * 1024
+    return 64 * 1024
 
 
 def _query_fixed_alma_rpm_file_inventory(package: str, work: Path, db: Path, payload: Path) -> str:
@@ -989,9 +979,7 @@ def _query_fixed_alma_rpm_file_inventory(package: str, work: Path, db: Path, pay
     limit = _fixed_alma_rpm_inventory_limit(package)
     if payload != work / (package + ".rpm"):
         _reject("NATIVE_EXECUTABLE_RPM_INVENTORY_PATH_REFUSED")
-    # Keep the general native manager output bound unchanged. A signed
-    # development RPM's longer inventory has its own bounded read and
-    # redacted failure classes, not a general-purpose RPM command seam.
+    # Keep the native manager output bounded and diagnostics redacted.
     try:
         with tempfile.TemporaryFile(dir=work) as output, tempfile.TemporaryFile(dir=work) as errors:
             result = subprocess.run(
@@ -1038,7 +1026,7 @@ def _authenticate_fixed_alma_rpm_members(work: Path, identities: dict[str, str])
     candidate. No package installation, extraction or host trust change.
     """
     if (type(identities) is not dict
-            or set(identities) not in ({"nginx-core"}, _FIXED_POLICY_PACKAGES)):
+            or set(identities) != {"nginx-core"}):
         _reject("NATIVE_EXECUTABLE_RPM_IDENTITY_REFUSED")
     for package, identity in identities.items():
         _fixed_alma_rpm_identity(package, identity)
@@ -1154,54 +1142,35 @@ def _fixed_policy_tool_snapshot() -> dict:
     return result
 
 
-def _authenticate_fixed_policy_tools() -> dict:
-    """Verify exact top-level installed tool bytes against signed native RPMs.
+def _require_fixed_policy_tools() -> dict:
+    """Trust distro-installed tools, not an independent online attestation.
 
-    This is necessary evidence, not proof of the entire transitive toolchain,
-    effective SELinux policy, permission to install policy or host authority.
+    The protected native RPM database and root-owned fixed files are inside
+    the OS trust boundary. Check package ownership and stability; do not
+    refresh repositories or fetch additional RPMs for SELinux tools.
     """
     if _native_distro() != "almalinux":
         _reject("DEDICATED_POLICY_TARGET_REFUSED")
     require_native_host_preconditions()
     labels = _Labels("almalinux", dedicated=True)
     before = _fixed_policy_tool_snapshot()
+    if set(before) != _FIXED_POLICY_PACKAGES:
+        _reject("DEDICATED_POLICY_NATIVE_TOOL_CHANGED")
     with tempfile.TemporaryDirectory(prefix="repocache-policy-native-tools-", dir="/var/tmp") as place:
         work = Path(place)
         if not _native_workspace_is_root_owned(work) or any(work.iterdir()):
             _reject("DEDICATED_POLICY_WORKSPACE_REFUSED")
-
-        def owners():
-            result = {}
-            for package in sorted(_FIXED_POLICY_PACKAGES):
-                path = _FIXED_ALMA_RPM_MEMBERS[package][0]
-                identity = _native_package_command(
-                    ["/usr/bin/rpm", "-qf", "--queryformat=%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}",
-                     path], work)
-                _fixed_alma_rpm_identity(package, identity)
-                result[package] = identity
-            return result
-
-        identities = owners()
-        members = _authenticate_fixed_alma_rpm_members(work, identities)
-        if (set(members) != _FIXED_POLICY_PACKAGES or owners() != identities
-                or _fixed_policy_tool_snapshot() != before):
+        for package in sorted(_FIXED_POLICY_PACKAGES):
+            path = _FIXED_ALMA_RPM_MEMBERS[package][0]
+            identity = _native_package_command(
+                ["/usr/bin/rpm", "-qf", "--queryformat=%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}",
+                 path], work)
+            _fixed_alma_rpm_identity(package, identity)
+        if _fixed_policy_tool_snapshot() != before:
             _reject("DEDICATED_POLICY_NATIVE_TOOL_CHANGED")
-        for package, (_, digest) in before.items():
-            if members[package][1] != digest:
-                _reject("DEDICATED_POLICY_NATIVE_TOOL_PAYLOAD_REFUSED")
     labels.finish()
     require_native_host_preconditions()
-    return {
-        "native_fixed_tool_payloads_verified": True,
-        "native_toolchain_provenance_verified": False,
-        "packages": {package: {"identity": identities[package],
-                               "rpm_sha256": members[package][0],
-                               "file_sha256": members[package][1]}
-                     for package in sorted(identities)},
-        "authorizes_policy_installation": False,
-        "authorizes_host_installation": False,
-        "authorizes_nginx_activation": False,
-    }
+    return before
 
 
 def _prepare_authenticated_initial_dedicated_bootstrap(

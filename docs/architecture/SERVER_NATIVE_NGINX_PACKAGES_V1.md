@@ -2136,17 +2136,13 @@ The compiler result does not attest all native toolchain dependencies, load a
 policy, authorize host placement or permit activation. Those gates remain
 separate; no stock labels or global SELinux policy are changed by compilation.
 
-The AlmaLinux candidate also verifies the exact installed top-level
-compiler, SELinux development Makefile and semodule bytes against their
-independently authenticated distro RPM members. The fixed-member verifier
-reuses the NGINX candidate's HTTPS repository, OS trust-anchor and isolated
-RPMDB checks; a single scratch metadata view and RPMDB serve the three
-fixed tool packages. It refuses ambiguous or wrong package identities,
-wrong member digests and observed local drift. The native disposable
-campaign compares the observed fixed tool file identities around actual
-compilation and policy loading. This proves only those fixed tool payloads,
-not every transitive tool or dependency, nor the active kernel policy or
-authority to install/activate on a real host.
+The v0.6.0 installer trusts the distribution's protected native package
+database and root-owned fixed tools. It checks RPM ownership for make,
+the SELinux development Makefile and semodule and retains file identity
+checks across compilation and policy observation. It does not download
+or independently authenticate their RPM payloads. Independent toolchain
+attestation is a deferred hardening candidate (#53), not a release claim.
+The NGINX executable's existing independent package authentication is unchanged.
 
 Dedicated worker placement now builds the protected namespace as a private
 sibling stage. The root-owned claim binds the exact authenticated placement
@@ -2162,12 +2158,9 @@ placement rechecks this claim under the retained state lock. Legacy placement
 and activation cannot adopt the dedicated claim or staging path. This is
 still a detached-root composition; actual host placement remains refused.
 
-The fixed signed RPM file inventory has a distinct bounded query. Only the
-SELinux development RPM may exceed the ordinary 64 KiB manager output
-limit (up to 4 MiB); the general native manager cap is unchanged. The
-query runs after exact RPM signature/identity verification, refuses command
-errors, diagnostics, invalid encoding and oversized inventory, and never
-exposes raw diagnostics. Native execution of this correction is required.
+The independent signed RPM member inventory is limited to nginx-core and
+64 KiB. Policy tool package identity is checked through the installed RPM
+database; no special large development-RPM inventory is needed.
 
 The retained native package-effects journal now accepts the dedicated
 namespace claim only for the exact authenticated worker receipt on
@@ -2183,7 +2176,7 @@ the release or policy independently, perform package effects or enable
 actual-root dedicated placement.
 
 The private fresh AlmaLinux worker placement now independently reauthenticates
-the release, matches the exact top-level signed native tool payloads, compiles
+the release, checks fixed distro-owned native tools, compiles
 the signed policy again and verifies the enabled priority-400 stored HLL
 against those compiled bytes. It repeats the tool, stored-module, host and
 fresh NGINX footprint checks around placement. Digest-only actual-root
@@ -2209,7 +2202,7 @@ or catalog publication is granted by this phase. Native acceptance of the
 extension remains required.
 
 The claimed installed dedicated phase bridge now reauthenticates the stored
-compiled policy and the fixed top-level native tool payloads before dispatch.
+compiled policy and fixed distro-owned native tools before dispatch.
 It independently observes the loaded kernel policy bytes from the fixed
 SELinux filesystem and binds a bounded stable enforcing status observation
 to the current boot UUID. Both digest pins are private to the authenticated

@@ -1746,9 +1746,13 @@ def test_authenticated_policy_compilation_pins_native_inputs_and_output(monkeypa
 def test_fixed_native_rpm_identity_and_member_scope(package, identity, valid):
     if valid:
         install._fixed_alma_rpm_identity(package, identity)
-        member = install._FIXED_ALMA_RPM_MEMBERS[package][0]
-        assert install._fixed_alma_rpm_member_digest(
-            package, "/foreign\t" + "f"*64 + "\n" + member + "\t" + "a"*64) == "a"*64
+        if package == "nginx-core":
+            member = install._FIXED_ALMA_RPM_MEMBERS[package][0]
+            assert install._fixed_alma_rpm_member_digest(
+                package, "/foreign\t" + "f"*64 + "\n" + member + "\t" + "a"*64) == "a"*64
+        else:
+            with pytest.raises(stage.WorkerStageError):
+                install._fixed_alma_rpm_inventory_limit(package)
     else:
         with pytest.raises(stage.WorkerStageError):
             install._fixed_alma_rpm_identity(package, identity)
@@ -1756,14 +1760,14 @@ def test_fixed_native_rpm_identity_and_member_scope(package, identity, valid):
 
 @pytest.mark.parametrize("fault", ["missing", "duplicate", "bad-digest", "foreign-path", "oversize"])
 def test_fixed_native_rpm_member_refuses_ambiguous_or_foreign_digest(fault):
-    member = "/usr/share/selinux/devel/Makefile\t" + "a"*64
+    member = "/usr/sbin/nginx\t" + "a"*64
     rows = {
         "missing": "", "duplicate": member + "\n" + member,
         "bad-digest": member[:-1] + "G",
-        "foreign-path": "/tmp" + member, "oversize": member + "\n" + "x"*(4*1024*1024),
+        "foreign-path": "/tmp" + member, "oversize": member + "\n" + "x"*65536,
     }[fault]
     with pytest.raises(stage.WorkerStageError):
-        install._fixed_alma_rpm_member_digest("selinux-policy-devel", rows)
+        install._fixed_alma_rpm_member_digest("nginx-core", rows)
 
 
 @pytest.mark.parametrize("fault", ["partial", "foreign", "invalid-identity"])
@@ -1777,17 +1781,13 @@ def test_native_rpm_candidate_scope_refuses_before_metadata_refresh(monkeypatch,
         install._authenticate_fixed_alma_rpm_members(tmp_path, identities)
 
 
-@pytest.mark.parametrize("fault", ["none", "debian", "owner", "owner-drift", "file-drift",
-                                   "digest", "missing-package", "signature"])
-def test_fixed_policy_native_tool_proof_binds_all_three_members(monkeypatch, tmp_path, fault):
+@pytest.mark.parametrize("fault", ["none", "debian", "owner", "file-drift", "missing-package", "missing-tool"])
+def test_fixed_policy_tools_use_native_ownership_without_online_attestation(monkeypatch, tmp_path, fault):
     from types import SimpleNamespace
     packages = install._FIXED_POLICY_PACKAGES
-    identities = {package: package + "-0:1.0-1.el10." + install._FIXED_ALMA_RPM_MEMBERS[package][1]
-                  for package in packages}
-    observed = {package: ((1, number), hashlib.sha256(package.encode()).hexdigest())
-                for number, package in enumerate(sorted(packages))}
-    calls = []
-    snapshots = []
+    observed = {p: ((1, i), hashlib.sha256(p.encode()).hexdigest())
+                for i, p in enumerate(sorted(packages))}
+    calls, snapshots = [], []
     monkeypatch.setattr(install, "_native_distro", lambda: "debian" if fault == "debian" else "almalinux")
     monkeypatch.setattr(install, "require_native_host_preconditions", lambda: None)
     monkeypatch.setattr(install, "_Labels", lambda *args, **kw: SimpleNamespace(finish=lambda: None))
@@ -1795,61 +1795,43 @@ def test_fixed_policy_native_tool_proof_binds_all_three_members(monkeypatch, tmp
 
     def snapshot():
         snapshots.append(True)
+        if fault == "missing-tool":
+            return {}
         if fault == "file-drift" and len(snapshots) > 1:
             return {**observed, "make": ((1, 999), observed["make"][1])}
         return observed.copy()
 
-    monkeypatch.setattr(install, "_fixed_policy_tool_snapshot", snapshot)
-
     def command(argv, work):
         assert argv[:2] == ["/usr/bin/rpm", "-qf"] and len(argv) == 4
-        package = next(key for key in packages if install._FIXED_ALMA_RPM_MEMBERS[key][0] == argv[-1])
-        calls.append(package)
-        if fault == "owner" or (fault == "owner-drift" and len(calls) > 3):
-            return "foreign-0:1-1.x86_64"
-        return identities[package]
-
-    monkeypatch.setattr(install, "_native_package_command", command)
-    authenticated = []
-
-    def authenticate(work, pins):
-        assert pins == identities
-        authenticated.append(True)
-        if fault == "signature":
-            raise stage.WorkerStageError("fixture signature refusal")
-        result = {package: ("a"*64, observed[package][1]) for package in packages}
-        if fault == "digest":
-            result["make"] = ("a"*64, "0"*64)
+        p = next(p for p in packages if install._FIXED_ALMA_RPM_MEMBERS[p][0] == argv[-1])
+        calls.append(p)
         if fault == "missing-package":
-            del result["make"]
-        return result
+            raise stage.WorkerStageError("fixture missing package")
+        if fault == "owner":
+            return "foreign-0:1-1.x86_64"
+        return p + "-0:1.0-1.el10." + install._FIXED_ALMA_RPM_MEMBERS[p][1]
 
-    monkeypatch.setattr(install, "_authenticate_fixed_alma_rpm_members", authenticate)
+    monkeypatch.setattr(install, "_fixed_policy_tool_snapshot", snapshot)
+    monkeypatch.setattr(install, "_native_package_command", command)
+    monkeypatch.setattr(install, "_authenticate_fixed_alma_rpm_members",
+                        lambda *args: pytest.fail("unexpected online RPM attestation"))
     if fault == "none":
-        report = install._authenticate_fixed_policy_tools()
-        assert report["native_fixed_tool_payloads_verified"] is True
-        assert not report["native_toolchain_provenance_verified"]
-        assert all(value is False for key, value in report.items() if key.startswith("authorizes_"))
-        assert set(report["packages"]) == packages
-        assert len(calls) == 6 and len(snapshots) == 2 and authenticated == [True]
+        assert install._require_fixed_policy_tools() == observed
+        assert len(calls) == 3 and len(snapshots) == 2
     else:
         with pytest.raises(stage.WorkerStageError):
-            install._authenticate_fixed_policy_tools()
-        if fault == "debian":
-            assert not calls and not snapshots and not authenticated
-        elif fault == "owner":
-            assert len(calls) == 1 and not authenticated
+            install._require_fixed_policy_tools()
+        if fault in ("debian", "missing-tool"):
+            assert not calls
+        elif fault in ("owner", "missing-package"):
+            assert len(calls) == 1
 
 @pytest.mark.skipif(os.geteuid() != 0, reason="requires disposable root-owned workspace")
-@pytest.mark.parametrize("scope,fault", [
-    ("nginx", "none"), ("policy", "none"), ("policy", "foreign-url"),
-    ("policy", "duplicate-url"), ("policy", "signature"), ("policy", "payload-changed"),
-    ("policy", "identity"), ("policy", "member"), ("policy", "algorithm"),
-    ("policy", "trust-anchor"),
-])
-def test_fixed_signed_rpm_member_verifier_keeps_native_trust_boundary(monkeypatch, tmp_path, scope, fault):
+@pytest.mark.parametrize("fault", ["none", "foreign-url", "duplicate-url", "signature",
+                                   "payload-changed", "identity", "member", "algorithm", "trust-anchor"])
+def test_fixed_signed_rpm_member_verifier_keeps_native_trust_boundary(monkeypatch, tmp_path, fault):
     from repocache import server_native_package_trust_v1 as trust
-    packages = {"nginx-core"} if scope == "nginx" else install._FIXED_POLICY_PACKAGES
+    packages = {"nginx-core"}
     identities = {p: p + "-0:1.0-1.el10." + install._FIXED_ALMA_RPM_MEMBERS[p][1] for p in packages}
     work = tmp_path / "work"
     work.mkdir(mode=0o700)
@@ -1942,10 +1924,7 @@ def test_fixed_signed_rpm_member_verifier_keeps_native_trust_boundary(monkeypatc
     monkeypatch.setattr(install, "_query_fixed_alma_rpm_file_inventory", inventory)
     monkeypatch.setattr(install, "_native_package_command", command)
     if fault == "none":
-        if scope == "nginx":
-            report = {"nginx-core": install._authenticate_candidate_rpm(work, identities["nginx-core"])}
-        else:
-            report = install._authenticate_fixed_alma_rpm_members(work, identities)
+        report = {"nginx-core": install._authenticate_candidate_rpm(work, identities["nginx-core"])}
         assert report == {p: (hashlib.sha256(("fixture RPM " + p).encode()).hexdigest(), "b"*64)
                           for p in packages}
         assert len(dbs) == 1
@@ -2015,13 +1994,12 @@ def test_fixed_policy_tool_snapshot_retains_native_path_identities(monkeypatch, 
             install._fixed_policy_tool_snapshot()
 
 @pytest.mark.parametrize("package,fault", [
-    ("nginx-core", "none"), ("selinux-policy-devel", "large"),
-    ("make", "large"), ("selinux-policy-devel", "oversize"),
-    ("selinux-policy-devel", "exit"), ("selinux-policy-devel", "stderr"),
-    ("selinux-policy-devel", "encoding"), ("selinux-policy-devel", "timeout"),
-    ("selinux-policy-devel", "path"), ("foreign", "scope"),
+    ("nginx-core", "none"), ("nginx-core", "large"), ("nginx-core", "oversize"),
+    ("nginx-core", "exit"), ("nginx-core", "stderr"), ("nginx-core", "encoding"),
+    ("nginx-core", "timeout"), ("nginx-core", "path"),
+    ("selinux-policy-devel", "scope"), ("foreign", "scope"),
 ])
-def test_fixed_rpm_file_inventory_bounds_large_signed_development_manifest(monkeypatch, tmp_path, package, fault):
+def test_fixed_rpm_file_inventory_remains_bounded_to_nginx(monkeypatch, tmp_path, package, fault):
     from types import SimpleNamespace
     work = tmp_path / "work"
     work.mkdir()
@@ -2054,7 +2032,7 @@ def test_fixed_rpm_file_inventory_bounds_large_signed_development_manifest(monke
         return SimpleNamespace(returncode=1 if fault == "exit" else 0)
 
     monkeypatch.setattr(install.subprocess, "run", run)
-    if fault == "none" or (fault == "large" and package == "selinux-policy-devel"):
+    if fault == "none":
         rows = install._query_fixed_alma_rpm_file_inventory(package, work, db, payload)
         assert install._fixed_alma_rpm_member_digest(package, rows) == "a"*64
         assert (len(rows) > 65536) is (fault == "large")
@@ -2067,7 +2045,7 @@ def test_fixed_rpm_file_inventory_bounds_large_signed_development_manifest(monke
 
 @pytest.mark.parametrize("fault", [
     None, "distro", "host", "release", "receipt", "config", "foreign", "inaccessible",
-    "process", "tools", "tool-member", "tool-drift", "compile", "wrong-worker",
+    "process", "tools", "tool-drift", "compile", "wrong-worker",
     "wrong-policy", "wrong-compiled", "loaded", "wrong-priority", "loaded-drift",
     "late-tool", "late-foreign",
 ])
@@ -2113,11 +2091,12 @@ def test_fresh_dedicated_worker_boundary_reauthenticates_before_placement(monkey
 
     def tools():
         calls.append("tools")
+        if fault == "tools":
+            raise stage.WorkerStageError("fixture native ownership refused")
         if fault == "tool-drift":
             current.clear()
-        return {"native_fixed_tool_payloads_verified": fault != "tools",
-                "packages": {p: {"file_sha256": ("0"*64 if fault == "tool-member" else data[1])}
-                             for p, data in snapshot.items()}}
+            return {}
+        return snapshot.copy()
 
     def compile_policy(place, **pins):
         assert place == assets and pins == dict(commit=commit, archive_sha256=archive)
@@ -2138,7 +2117,7 @@ def test_fresh_dedicated_worker_boundary_reauthenticates_before_placement(monkey
                 "enabled_priority": 100 if fault == "wrong-priority" else 400,
                 "compiled_policy_sha256": digest}
 
-    monkeypatch.setattr(install, "_authenticate_fixed_policy_tools", tools)
+    monkeypatch.setattr(install, "_require_fixed_policy_tools", tools)
     monkeypatch.setattr(install, "_compile_authenticated_fixed_dedicated_policy", compile_policy)
     monkeypatch.setattr(install, "_observe_fixed_dedicated_policy", observe)
     if fault == "foreign":
@@ -2173,7 +2152,7 @@ def test_fresh_dedicated_worker_boundary_reauthenticates_before_placement(monkey
             prepare()()
         if fault in ("distro", "host", "release", "receipt", "config", "foreign", "inaccessible", "process"):
             assert "tools" not in calls
-        if fault in ("tools", "tool-member", "tool-drift"):
+        if fault in ("tools", "tool-drift"):
             assert "compile" not in calls
         if fault in ("compile", "wrong-worker", "wrong-policy", "wrong-compiled"):
             assert "observe" not in calls
