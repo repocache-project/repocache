@@ -3434,6 +3434,7 @@ def _read_proposal_at(state: int, name: str) -> bytes | None:
 
 def _stage_proposal_under_root(
     root_fd: int, raw: bytes, reviewed_sha: str, *, expected_state_sha256: str | None = None,
+    authenticated_placement_sha256: str | None = None,
 ) -> dict:
     if not signatures.HEX64.fullmatch(reviewed_sha) or hashlib.sha256(raw).hexdigest() != reviewed_sha:
         _reject("PROPOSAL_PIN_MISMATCH")
@@ -3447,6 +3448,18 @@ def _stage_proposal_under_root(
         # Staging never adopts foreign files or consumes a pending WAL.
         # A dedicated ownership claim must select the dedicated manifest
         # domain, even when no managed generation has yet been committed.
+        dedicated_claimed = _DEDICATED_WORKER_CLAIM in os.listdir(state)
+
+        def placement():
+            if dedicated_claimed:
+                if (type(authenticated_placement_sha256) is not str
+                        or signatures.HEX64.fullmatch(authenticated_placement_sha256) is None):
+                    _reject("PROPOSAL_DEDICATED_PLACEMENT_REFUSED")
+                _require_completed_dedicated_claim(root_fd, state, authenticated_placement_sha256)
+            elif _DEDICATED_WORKER_CLAIM in os.listdir(state):
+                _reject("PROPOSAL_DEDICATED_PLACEMENT_REFUSED")
+
+        placement()
         claimed = any(name.startswith(OWNED_NGINX_CONFIG_MARKER_PREFIX)
                       for name in os.listdir(state))
         if claimed:
@@ -3475,6 +3488,7 @@ def _stage_proposal_under_root(
                 _reject("PREVIOUS_STATE_PIN_MISMATCH")
             if interrupted is not None:
                 _reject("PROPOSAL_STAGE_PENDING")
+            placement()
             return {
                 "status": "AUTHENTICATED_V2_PROPOSAL_ALREADY_COMMITTED",
                 "proposed_state_sha256": reviewed_sha,
@@ -3510,10 +3524,12 @@ def _stage_proposal_under_root(
             check_layout()
             if _read_owned_resources(state, nginx, public) != owned:
                 _reject("PROPOSAL_OWNED_STATE_CHANGED")
+        placement()
         if interrupted is not None:
             _unlink_known(state, _PROPOSAL_STAGE, envelope, 0, _MAX_ENVELOPE)
         if prior != envelope:
             _write_private(state, _PROPOSAL, _PROPOSAL_STAGE, prior, envelope, _MAX_ENVELOPE)
+        placement()
     return {
         "status": "AUTHENTICATED_V2_PROPOSAL_STAGED",
         "proposed_state_sha256": reviewed_sha,
@@ -3529,7 +3545,15 @@ def stage_authenticated_proposal(
     """Verify the installed worker against the authenticated release before staging."""
     _native_distro()
     require_native_host_preconditions()
-    stage.verify_installed_worker(assets, commit=commit, archive_sha256=archive_sha256)
+    audit = stage.verify_installed_worker(assets, commit=commit, archive_sha256=archive_sha256)
+    if (type(audit) is not dict or audit.get("status") != "AUTHENTICATED_WORKER_FILES_MATCH"
+            or audit.get("source_sha") != commit or audit.get("archive_sha256") != archive_sha256):
+        _reject("PROPOSAL_DEDICATED_PLACEMENT_REFUSED")
+    # The installed audit changes only the status of the signed-source receipt.
+    # Reconstruct the original durable placement bytes; do not trust a digest
+    # supplied by a request or inferred from an unauthenticated host file.
+    placement_sha = hashlib.sha256(stage._json_line(
+        {**audit, "status": "AUTHENTICATED_WORKER_STAGED"})).hexdigest()
     with ExitStack() as stack:
         source = os.open(snapshot.parent, stage._DIRECTORY)
         stack.callback(os.close, source)
@@ -3538,6 +3562,7 @@ def stage_authenticated_proposal(
         stack.callback(os.close, root)
         return _stage_proposal_under_root(
             root, raw, proposal_sha256, expected_state_sha256=expected_state_sha256,
+            authenticated_placement_sha256=placement_sha,
         )
 
 
