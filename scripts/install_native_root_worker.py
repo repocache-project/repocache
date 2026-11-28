@@ -674,6 +674,13 @@ def _compile_authenticated_fixed_dedicated_policy(
     }
 
 
+def _require_completed_dedicated_claim(root, state, digest):
+    try:
+        _verify_published_dedicated_worker_claim_under_lock(root, state, digest)
+    except (OSError, ValueError, TypeError):
+        _reject("NATIVE_DEDICATED_RECOVERY_PLACEMENT_REFUSED")
+
+
 def _authenticated_loaded_policy_boundary(
     assets: Path, *, commit: str, archive_sha256: str,
     expected_payloads: dict[str, bytes], expected_receipt: dict,
@@ -1248,7 +1255,7 @@ def _stage_authenticated_native_executable_candidate(
         if claimed:
             if not dedicated_selinux:
                 _reject("NATIVE_EXECUTABLE_DEDICATED_POLICY_REFUSED")
-            _verify_published_dedicated_worker_claim_under_lock(
+            _require_completed_dedicated_claim(
                 root, state, hashlib.sha256(expected).hexdigest())
             policy_boundary = _authenticated_loaded_policy_boundary(
                 assets, commit=commit, archive_sha256=archive_sha256,
@@ -1258,7 +1265,7 @@ def _stage_authenticated_native_executable_candidate(
         def require_boundary():
             if claimed:
                 policy_boundary()
-                _verify_published_dedicated_worker_claim_under_lock(
+                _require_completed_dedicated_claim(
                     root, state, hashlib.sha256(expected).hexdigest())
             elif _DEDICATED_WORKER_CLAIM in os.listdir(state):
                 _reject("NATIVE_EXECUTABLE_WORKER_RECEIPT_REFUSED")
@@ -2657,7 +2664,7 @@ def _authenticated_prepared_dedicated_bridge(
             validate_pins(recovery_pins)
             claimed = _DEDICATED_WORKER_CLAIM in os.listdir(state)
             if initial_action is not None or initial_pending or claimed:
-                _verify_published_dedicated_worker_claim_under_lock(root, state, placement_sha)
+                _require_completed_dedicated_claim(root, state, placement_sha)
             if initial_action is not None:
                 from repocache.server_native_v2_transaction_v1 import (
                     _OWNED_WAL_TMP, _owned_layout_locked, _read_owned_resources,
@@ -2739,7 +2746,7 @@ def _authenticated_prepared_dedicated_bridge(
                     _reject("NATIVE_EXECUTABLE_PACKAGE_CHANGED")
             stage._audit_worker_files(Path("/"), payloads)
             if initial_action is not None or initial_pending or claimed:
-                _verify_published_dedicated_worker_claim_under_lock(root, state, placement_sha)
+                _require_completed_dedicated_claim(root, state, placement_sha)
     finally:
         os.close(root)
     # No protected resource changed before releasing the first lock.

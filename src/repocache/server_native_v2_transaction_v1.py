@@ -4821,8 +4821,11 @@ def _installed_dedicated_lifecycle(pins: dict, *, prepare: bool, start: bool = F
         def placement():
             _recheck(chain, 0)
             if initial_action is not None or initial_pending or claimed:
-                _verify_published_dedicated_worker_claim_under_lock(
-                    root, state, pins["placement_sha256"])
+                try:
+                    _verify_published_dedicated_worker_claim_under_lock(
+                        root, state, pins["placement_sha256"])
+                except (OSError, ValueError, TypeError):
+                    _deny("OWNED_DEDICATED_INSTALLER_PLACEMENT_REFUSED")
             elif _DEDICATED_WORKER_CLAIM in os.listdir(state):
                 _deny("OWNED_DEDICATED_INSTALLER_PLACEMENT_REFUSED")
             if (_read_file(state, receipt_name, 0, 8192) != raw
