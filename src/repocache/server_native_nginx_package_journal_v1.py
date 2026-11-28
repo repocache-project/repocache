@@ -88,10 +88,69 @@ def _no_pending_native_effects(directory: int, owner_uid: int) -> None:
             _deny("NATIVE_PACKAGE_EFFECTS_RECONCILIATION_REQUIRED")
 
 
+def _verify_dedicated_package_namespace(
+    root_fd: int, directory: int, *, owner_uid: int, distribution: str,
+    expected_worker_receipt: bytes | None, pending: bool = False,
+) -> None:
+    """Verify the claimed fresh namespace under the caller's retained lock.
+
+    This is a refusal-only ownership check, not release or policy authority.
+    No existing directory or label is repaired or adopted.
+    """
+    from contextlib import ExitStack
+    from repocache.server_protected_namespace_bootstrap_v1 import (
+        _DEDICATED_WORKER_CLAIM, _DEDICATED_WORKER_STAGE,
+        _dedicated_ancestry, _require_dedicated_worker_claim,
+        _verified_directory, _structural,
+    )
+    from repocache.server_protected_state_inspect_v1 import _walk, _recheck
+
+    if (owner_uid != 0 or distribution != "almalinux"
+            or type(expected_worker_receipt) is not bytes
+            or not 1 <= len(expected_worker_receipt) <= 8192):
+        _deny("NATIVE_FOREIGN_PROTECTED_STATE")
+    digest = hashlib.sha256(expected_worker_receipt).hexdigest()
+    marker = ".native-worker-placement.complete-" + digest
+    receipt_name = ".native-worker-receipt-v1.json"
+    expected = {LOCK_NAME, marker, receipt_name, _DEDICATED_WORKER_CLAIM}
+    if pending:
+        expected.add(NATIVE_PENDING_NAME)
+    try:
+        with ExitStack() as stack:
+            anchor, chain = _walk(root_fd, ("var", "lib", "repocache"), stack, 0)
+            lib = chain[-1][0]
+            if any(name.startswith(_DEDICATED_WORKER_STAGE) for name in os.listdir(lib)):
+                _deny("NATIVE_FOREIGN_PROTECTED_STATE")
+            _dedicated_ancestry(root_fd, chain)
+            state, identity = _verified_directory(anchor, "server", 0, stack, mode=0o700)
+            public, _ = _verified_directory(anchor, "public", 0, stack, mode=0o755)
+            if (_structural(os.fstat(directory)) != identity
+                    or set(os.listdir(anchor)) != {"server", "public"}
+                    or os.listdir(public)
+                    or set(os.listdir(directory)) != expected
+                    or _read_file(directory, receipt_name, 0, 8192) != expected_worker_receipt
+                    or os.stat(receipt_name, dir_fd=directory, follow_symlinks=False).st_gid != 0):
+                _deny("NATIVE_FOREIGN_PROTECTED_STATE")
+            _require_dedicated_worker_claim(root_fd, anchor, directory, public, digest)
+            _recheck(chain, 0)
+            if (_structural(os.stat("server", dir_fd=anchor, follow_symlinks=False)) != identity
+                    or _structural(os.stat("public", dir_fd=anchor, follow_symlinks=False))
+                       != _structural(os.fstat(public))
+                    or os.listdir(public)
+                    or set(os.listdir(directory)) != expected
+                    or any(name.startswith(_DEDICATED_WORKER_STAGE) for name in os.listdir(lib))):
+                _deny("NATIVE_FOREIGN_PROTECTED_STATE")
+    except NativePackageJournalError:
+        raise
+    except (OSError, ValueError, TypeError):
+        _deny("NATIVE_FOREIGN_PROTECTED_STATE")
+
+
 def _prepare_native_journal_under_lock(
     directory: int, *, owner_uid: int, distribution: str,
     inject_fault: Callable[[str], None] | None = None,
     expected_worker_receipt: bytes | None = None,
+    root_fd: int | None = None,
 ) -> dict[str, Any]:
     """Persist fixed native package effects marker while #31 lock is held.
 
@@ -130,6 +189,15 @@ def _prepare_native_journal_under_lock(
         marker = ".native-worker-placement.complete-" + hashlib.sha256(
             expected_worker_receipt,
         ).hexdigest()
+        from repocache.server_protected_namespace_bootstrap_v1 import _DEDICATED_WORKER_CLAIM
+        if _DEDICATED_WORKER_CLAIM in entries:
+            if root_fd is None:
+                _deny("NATIVE_FOREIGN_PROTECTED_STATE")
+            _verify_dedicated_package_namespace(
+                root_fd, directory, owner_uid=owner_uid, distribution=distribution,
+                expected_worker_receipt=expected_worker_receipt,
+            )
+            entries.remove(_DEDICATED_WORKER_CLAIM)
         if entries != {LOCK_NAME, marker, receipt_name}:
             _deny("NATIVE_FOREIGN_PROTECTED_STATE")
         receipt_info = os.stat(receipt_name, dir_fd=directory, follow_symlinks=False)
@@ -335,12 +403,19 @@ def _retain_native_package_journal_lock_under_root(
             if (preflight_before_journal is not None
                     and preflight_before_journal() is not None):
                 _deny("NATIVE_JOURNAL_PREFLIGHT_INVALID")
+            from repocache.server_protected_namespace_bootstrap_v1 import _DEDICATED_WORKER_CLAIM
+            dedicated = _DEDICATED_WORKER_CLAIM in os.listdir(directory)
             try:
                 prepared = _prepare_native_journal_under_lock(
                     directory, owner_uid=owner_uid,
                     distribution=distribution, inject_fault=inject_fault,
-                    expected_worker_receipt=expected_worker_receipt,
+                    expected_worker_receipt=expected_worker_receipt, root_fd=root_fd,
                 )
+                if dedicated:
+                    _verify_dedicated_package_namespace(
+                        root_fd, directory, owner_uid=owner_uid, distribution=distribution,
+                        expected_worker_receipt=expected_worker_receipt, pending=True,
+                    )
             except NativePackageJournalError:
                 raise
             except (ProtectedStateStoreError, OSError, ValueError, TypeError):
@@ -353,6 +428,11 @@ def _retain_native_package_journal_lock_under_root(
                 if not active or finished:
                     _deny("NATIVE_COMPLETION_SCOPE_EXPIRED")
                 finished = True
+                if dedicated:
+                    _verify_dedicated_package_namespace(
+                        root_fd, directory, owner_uid=owner_uid, distribution=distribution,
+                        expected_worker_receipt=expected_worker_receipt, pending=True,
+                    )
                 return _complete_native_install_after_verified_manager_under_lock(
                     directory, owner_uid=owner_uid, distribution=distribution,
                 )

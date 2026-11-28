@@ -974,3 +974,108 @@ def test_abrupt_completion_boundary_never_loses_both_audit_markers(
             root, owner_uid=owner, distribution=distribution,
         )
     assert completed.read_bytes() == preserved
+
+@pytest.mark.parametrize("fault", [
+    None, "wrong-distribution", "unpinned", "wrong-receipt", "claim-changed",
+    "label-changed", "public-replaced", "public-nonempty", "foreign-sibling",
+    "stage-conflict", "pending-placement", "claim-symlink", "claim-hardlink",
+    "after-journal", "before-completion",
+])
+def test_dedicated_package_journal_requires_exact_fresh_claim(tmp_path, monkeypatch, fault):
+    import hashlib
+    import stat
+    from repocache import server_protected_namespace_bootstrap_v1 as bootstrap
+    from repocache import server_native_nginx_package_journal_v1 as journal
+
+    if os.geteuid() != 0:
+        pytest.skip("requires a root-owned disposable namespace")
+    root = tmp_path / "root"
+    lib = root / "var" / "lib"
+    lib.mkdir(parents=True, mode=0o755)
+    raw = b'{"fixture":"dedicated-placement"}\n'
+    digest = hashlib.sha256(raw).hexdigest()
+    final = lib / "repocache"
+    state = final / "server"
+    public = final / "public"
+    claim = state / bootstrap._DEDICATED_WORKER_CLAIM
+    labels = {}
+    label = bootstrap._DEDICATED_PUBLIC_CONTEXT + b"\0"
+    foreign = b"system_u:object_r:var_lib_t:s0\0"
+    monkeypatch.setattr(os, "listxattr", lambda fd: ["security.selinux"])
+    monkeypatch.setattr(os, "getxattr",
+                        lambda fd, name: labels.get(os.fstat(fd).st_ino, foreign))
+
+    def set_label(fd, name, value):
+        assert name == "security.selinux" and value == label
+        assert stat.S_IMODE(os.fstat(fd).st_mode) == 0o700
+        assert not final.exists()
+        labels[os.fstat(fd).st_ino] = value
+
+    monkeypatch.setattr(os, "setxattr", set_label)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        bootstrap._prepare_dedicated_worker_namespace_under_root(fd, receipt_sha256=digest)
+        marker = state / (bootstrap._WORKER_PLACEMENT_PREFIX + "complete-" + digest)
+        marker.touch(mode=0o600)
+        receipt = state / ".native-worker-receipt-v1.json"
+        receipt.write_bytes(raw)
+        receipt.chmod(0o600)
+        if fault == "claim-changed":
+            claim.write_bytes(b"changed")
+        elif fault == "label-changed":
+            labels[public.stat().st_ino] = foreign
+        elif fault == "public-replaced":
+            public.rename(final / "old-public")
+            public.mkdir(mode=0o755)
+            labels[public.stat().st_ino] = label
+        elif fault == "public-nonempty":
+            (public / "foreign").touch()
+        elif fault == "foreign-sibling":
+            (final / "foreign").touch()
+        elif fault == "stage-conflict":
+            (lib / (bootstrap._DEDICATED_WORKER_STAGE + digest)).mkdir()
+        elif fault == "pending-placement":
+            (state / (bootstrap._WORKER_PLACEMENT_PREFIX + "pending-" + digest)).touch(mode=0o600)
+        elif fault in ("claim-symlink", "claim-hardlink"):
+            saved = lib / "foreign-claim"
+            claim.rename(saved)
+            if fault == "claim-symlink":
+                claim.symlink_to(saved)
+            else:
+                os.link(saved, claim)
+
+        def inject(point):
+            if fault == "after-journal" and point == "native_journal_published":
+                labels[public.stat().st_ino] = foreign
+
+        def prepare():
+            return journal._retain_native_package_journal_lock_under_root(
+                fd, owner_uid=0, distribution="debian" if fault == "wrong-distribution" else "almalinux",
+                expected_worker_receipt=(None if fault == "unpinned" else
+                                         b"other" if fault == "wrong-receipt" else raw),
+                expose_audited_completion=True, inject_fault=inject,
+            )
+
+        if fault in (None, "before-completion"):
+            with prepare() as report:
+                assert report["status"] == "NATIVE_PACKAGE_EFFECTS_JOURNAL_DURABLE"
+                assert report["authorizes_package_installation"] is False
+                assert report["authorizes_nginx_reload"] is False
+                if fault == "before-completion":
+                    labels[public.stat().st_ino] = foreign
+                    monkeypatch.setattr(journal, "_complete_native_install_after_verified_manager_under_lock",
+                                        lambda *a, **kw: pytest.fail("foreign claim reached completion"))
+                    with pytest.raises(NativePackageJournalError, match="NATIVE_FOREIGN_PROTECTED_STATE"):
+                        report["_complete_under_lock"]()
+            assert (state / NATIVE_PENDING_NAME).is_file()
+        else:
+            with pytest.raises(NativePackageJournalError, match="NATIVE_FOREIGN_PROTECTED_STATE"):
+                with prepare():
+                    pytest.fail("unverified dedicated namespace reached package scope")
+            assert (state / NATIVE_PENDING_NAME).exists() == (fault == "after-journal")
+        assert not (state / NATIVE_TMP_NAME).exists()
+        assert not (state / journal.NATIVE_COMPLETE_NAME).exists()
+        assert marker.is_file() and receipt.read_bytes() == raw
+    finally:
+        os.close(fd)
+
