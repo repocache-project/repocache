@@ -6756,3 +6756,49 @@ def test_initial_dedicated_catalog_withdrawal_requires_exact_owned_inode(tmp_pat
             assert native._identity(path.stat()) == native._identity(before)
     finally:
         os.close(fd)
+
+@pytest.mark.parametrize("fault", [None, "missing-pin", "foreign-pin", "claim-drift", "no-bootstrap"])
+def test_dedicated_proposal_requires_authenticated_placement_claim(filesystem, monkeypatch, fault):
+    from contextlib import ExitStack
+    from repocache import server_protected_namespace_bootstrap_v1 as bootstrap
+
+    root, state, _, catalog, events = filesystem
+    state.parent.chmod(0o711)
+    monkeypatch.setattr(os, "listxattr", lambda fd: ["security.selinux"])
+    monkeypatch.setattr(os, "getxattr", lambda fd, name: native._DEDICATED_PUBLIC_CONTEXT + b"\0")
+    receipt = b"synthetic fixture placement receipt\n"
+    digest = hashlib.sha256(receipt).hexdigest()
+    marker = bootstrap._WORKER_PLACEMENT_PREFIX + "complete-" + digest
+    with ExitStack() as stack:
+        opened = []
+        for path in (state.parent, state, state.parent / "public"):
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, fd)
+            opened.append(fd)
+        claim = bootstrap._dedicated_worker_claim_bytes(root, *opened, digest)
+    for name, raw in ((".native-worker-receipt-v1.json", receipt), (marker, b""),
+                      (bootstrap._DEDICATED_WORKER_CLAIM, b"foreign" if fault == "claim-drift" else claim)):
+        path = state / name
+        path.write_bytes(raw)
+        path.chmod(0o600)
+    if fault != "no-bootstrap":
+        _owned_fixture_paths(filesystem, _owned_bootstrap_resources())
+    raw = _owned_generation(active=False, distribution="almalinux")[V2_STATE]
+    reviewed = hashlib.sha256(raw).hexdigest()
+    pin = None if fault == "missing-pin" else "0"*64 if fault == "foreign-pin" else digest
+    def stage_proposal():
+        return installer._stage_proposal_under_root(
+            root, raw, reviewed, authenticated_placement_sha256=pin)
+    proposal = state / _NAME
+    if fault is None:
+        report = stage_proposal()
+        assert report["expected_generation"] == 0
+        assert report["authorizes_service_activation"] is False
+        before = (proposal.read_bytes(), proposal.stat().st_ino, proposal.stat().st_mtime_ns)
+        assert stage_proposal() == report
+        assert (proposal.read_bytes(), proposal.stat().st_ino, proposal.stat().st_mtime_ns) == before
+    else:
+        with pytest.raises(ValueError):
+            stage_proposal()
+        assert not proposal.exists()
+    assert not catalog.exists() and not events
