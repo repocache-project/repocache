@@ -314,7 +314,9 @@ def dedicated_claim_root(isolated_root, monkeypatch):
         assert name == "security.selinux" and value == context
         assert stat.S_IMODE(os.fstat(fd).st_mode) == 0o700
         assert not final.exists()
-        assert os.fstat(fd).st_ino == (staged / "public").stat().st_ino
+        stages = list(lib.glob(bootstrap._DEDICATED_WORKER_STAGE + "*"))
+        assert len(stages) == 1
+        assert os.fstat(fd).st_ino == (stages[0] / "public").stat().st_ino
         labels[os.fstat(fd).st_ino] = value
         writes.append(os.fstat(fd).st_ino)
 
@@ -465,3 +467,65 @@ def test_dedicated_claim_legacy_bootstrap_refuses_staged_namespace(dedicated_cla
         provision(root_fd, 0, public_catalog=True)
     assert not final.exists() and staged.is_dir()
     assert prepare()["worker_receipt_claim_verified"]
+
+@pytest.mark.parametrize("fault", [
+    None, "incomplete", "receipt-missing", "receipt-drift", "claim-drift",
+    "claim-xattr", "lock-xattr", "marker-xattr", "receipt-xattr", "foreign-mount",
+    "stage-conflict", "foreign-sibling", "public-label", "public-replaced",
+])
+def test_completed_dedicated_worker_claim_observation_refuses_drift(
+    dedicated_claim_root, monkeypatch, fault,
+):
+    import hashlib
+    from repocache.server_protected_state_store_v1 import _locked
+    bootstrap, root_fd, final, staged, _, prepare, labels, writes = dedicated_claim_root
+    raw = b'{"fixture":"authenticated-placement"}\n'
+    digest = hashlib.sha256(raw).hexdigest()
+    prepare(receipt_sha256=digest)
+    state = final / "server"
+    public = final / "public"
+    claim = state / bootstrap._DEDICATED_WORKER_CLAIM
+    marker = state / (bootstrap._WORKER_PLACEMENT_PREFIX + "complete-" + digest)
+    receipt = state / ".native-worker-receipt-v1.json"
+    if fault != "incomplete":
+        marker.touch(mode=0o600)
+    if fault != "receipt-missing":
+        receipt.write_bytes(b"changed" if fault == "receipt-drift" else raw)
+        receipt.chmod(0o600)
+    if fault == "claim-drift":
+        claim.write_bytes(b"foreign")
+    if fault in ("claim-xattr", "lock-xattr", "marker-xattr", "receipt-xattr"):
+        target = {"claim-xattr": claim, "lock-xattr": state / LOCK_NAME,
+                  "marker-xattr": marker, "receipt-xattr": receipt}[fault].stat().st_ino
+        monkeypatch.setattr(os, "listxattr", lambda fd: (
+            ["security.selinux", "system.posix_acl_access"] if os.fstat(fd).st_ino == target
+            else ["security.selinux"]))
+    if fault == "foreign-mount":
+        target = receipt.stat().st_ino
+        real_mount = bootstrap._mount
+        monkeypatch.setattr(bootstrap, "_mount", lambda fd: (
+            "foreign" if os.fstat(fd).st_ino == target else real_mount(fd)))
+    if fault == "stage-conflict":
+        staged.mkdir()
+    if fault == "foreign-sibling":
+        (final / "foreign").touch()
+    if fault == "public-label":
+        labels[public.stat().st_ino] = b"system_u:object_r:var_lib_t:s0\0"
+    if fault == "public-replaced":
+        public.rename(final / "saved-public")
+        public.mkdir(mode=0o755)
+        labels[public.stat().st_ino] = bootstrap._DEDICATED_PUBLIC_CONTEXT + b"\0"
+    before = list(writes)
+    with _locked(root_fd, 0) as fd:
+        if fault is None:
+            # Complete placement may later serve a catalog; observation
+            # binds the same public directory, not a permanently empty leaf.
+            assert bootstrap._verify_published_dedicated_worker_claim_under_lock(
+                root_fd, fd, digest) is None
+            (public / "catalog.json").write_bytes(b"fixture")
+            assert bootstrap._verify_published_dedicated_worker_claim_under_lock(
+                root_fd, fd, digest) is None
+        else:
+            with pytest.raises(ProtectedBootstrapError):
+                bootstrap._verify_published_dedicated_worker_claim_under_lock(root_fd, fd, digest)
+    assert writes == before

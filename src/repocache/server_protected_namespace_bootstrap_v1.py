@@ -19,7 +19,7 @@ from typing import Any, Callable
 from repocache.server_protected_state_inspect_v1 import (
     _DIRECTORY_FLAGS, _identity, _recheck, _safe_directory, _walk,
 )
-from repocache.server_protected_state_store_v1 import LOCK_NAME, _locked, _read_file
+from repocache.server_protected_state_store_v1 import LOCK_NAME, _locked
 from repocache.server_native_installed_storage_v1 import _mount, _rename_directory_noreplace
 
 _PARENT = ("var", "lib")
@@ -282,25 +282,37 @@ def _dedicated_worker_claim_bytes(root, anchor, state, public, receipt_sha256):
 
 def _read_dedicated_private(directory, name, maximum):
     """Read a fixed protected leaf with the dedicated mount/xattr boundary."""
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK |
-                 os.O_CLOEXEC, dir_fd=directory)
-    try:
-        before = os.fstat(fd)
+    with ExitStack() as stack:
+        pinned = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         dir_fd=directory)
+        stack.callback(os.close, pinned)
+        before = os.fstat(pinned)
         if (not stat.S_ISREG(before.st_mode)
                 or (before.st_uid, before.st_gid) != (0, 0)
                 or stat.S_IMODE(before.st_mode) != 0o600
-                or before.st_nlink != 1 or _mount(fd) != _mount(directory)
+                or before.st_nlink != 1 or not 0 <= before.st_size <= maximum
+                or _mount(pinned) != _mount(directory)):
+            _deny("DEDICATED_WORKER_PRIVATE_METADATA_REFUSED")
+        # Open only the already inspected regular inode, never a device or
+        # a changed name in the private directory.
+        fd = os.open(f"/proc/self/fd/{pinned}", os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        stack.callback(os.close, fd)
+        if (_identity(os.fstat(fd)) != _identity(before)
                 or set(os.listxattr(fd)) != {"security.selinux"}):
             _deny("DEDICATED_WORKER_PRIVATE_METADATA_REFUSED")
-        raw = _read_file(directory, name, 0, maximum)
-        if (raw is None or _identity(os.fstat(fd)) != _identity(before)
+        raw = bytearray()
+        while len(raw) <= maximum:
+            part = os.read(fd, min(65536, maximum + 1 - len(raw)))
+            if not part:
+                break
+            raw.extend(part)
+        if (len(raw) != before.st_size
+                or _identity(os.fstat(fd)) != _identity(before)
                 or _identity(os.stat(name, dir_fd=directory, follow_symlinks=False)) != _identity(before)
                 or set(os.listxattr(fd)) != {"security.selinux"}
                 or _mount(fd) != _mount(directory)):
             _deny("DEDICATED_WORKER_PRIVATE_CHANGED")
-        return raw
-    finally:
-        os.close(fd)
+        return bytes(raw)
 
 
 def _require_dedicated_worker_claim(root, anchor, state, public, receipt_sha256, *, staged=False):
