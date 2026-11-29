@@ -5888,7 +5888,7 @@ def test_fixed_policy_fixture_preserves_fresh_and_legacy_paths(monkeypatch, tmp_
                         lambda: {("100", "base", "pp")} | (
                             {("400", guest.FIXED_MODULE, "pp")} if installed else set()))
     monkeypatch.setattr(guest, "installed_modules",
-                        lambda: "base\\nrepocache_nginx\\n" if installed else "base\\n")
+                        lambda: "base\nrepocache_nginx\n" if installed else "base\n")
     def observation(value):
         assert installed and value == digest
         return value
