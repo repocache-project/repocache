@@ -1084,7 +1084,9 @@ def test_fixture_preserves_only_exact_stopped_runtime(tmp_path, monkeypatch, fau
 @pytest.mark.parametrize("fault", ["legacy", "rolled", "partial", "foreign",
                                     "rollover", "no-wal", "debian", "selection",
                                     "bridge", "symlink", "bad-selection",
-                                    "committed", "committed-bridge", "committed-selection"])
+                                    "committed", "committed-bridge", "committed-selection",
+                                    "initial", "initial-bridge", "initial-unclaimed",
+                                    "initial-extra-pin", "claimed-rollback", "claim-only"])
 def test_authenticated_activation_selects_dedicated_only_from_retained_evidence(
         monkeypatch, tmp_path, fault):
     import os
@@ -1112,6 +1114,16 @@ def test_authenticated_activation_selects_dedicated_only_from_retained_evidence(
         if fault.startswith("committed"):
             del selected["wal_sha256"]
             selected["generation_manifest_sha256"] = "f"*64
+    if fault.startswith("initial"):
+        selected["generation_manifest_sha256"] = "1"*64
+        if fault != "initial-unclaimed":
+            names.append(host._DEDICATED_WORKER_CLAIM)
+        if fault == "initial-extra-pin":
+            selected["foreign_sha256"] = "2"*64
+    elif fault == "claimed-rollback":
+        names.append(host._DEDICATED_WORKER_CLAIM)
+    elif fault == "claim-only":
+        names = [host._DEDICATED_WORKER_CLAIM]
     for name in names:
         (tmp_path / name).touch()
     if fault == "symlink":
@@ -1172,8 +1184,16 @@ def test_authenticated_activation_selects_dedicated_only_from_retained_evidence(
         return {"status": "OWNED_DEDICATED_WAL_ROLLBACK_OBSERVED"}
     monkeypatch.setattr(host, "_recover_authenticated_rolled_dedicated_nginx", recover)
     def start(assets, **kw):
-        assert not locked and kw == {**release, "expected_rolled_pins": selected,
-                                     "recovery_pins": None, "start": True}
+        assert not locked
+        if fault.startswith("initial"):
+            assert kw == {**release, "expected_rolled_pins": selected,
+                          "recovery_pins": None, "initial_pending_action": "finish"}
+            calls.append("finish")
+            if fault == "initial-bridge":
+                raise stage.WorkerStageError("INITIAL_FINISH_REFUSED")
+            return {"status": "OWNED_DEDICATED_INITIAL_WAL_COMMIT_OBSERVED"}
+        assert kw == {**release, "expected_rolled_pins": selected,
+                      "recovery_pins": None, "start": True}
         calls.append("start")
         if fault == "committed-bridge":
             raise stage.WorkerStageError("START_REFUSED")
@@ -1182,12 +1202,18 @@ def test_authenticated_activation_selects_dedicated_only_from_retained_evidence(
     if fault == "legacy":
         assert host.activate_authenticated_native_nginx(tmp_path, **release) == {"status": "LEGACY"}
         assert calls == ["audit", "legacy"]
-    elif fault == "rolled":
+    elif fault in ("rolled", "claimed-rollback"):
         assert host.activate_authenticated_native_nginx(tmp_path, **release) == {
             "status": "OWNED_DEDICATED_WAL_ROLLBACK_OBSERVED",
             "nginx_active_verified": True, "nginx_enabled_verified": False,
             "enablement_changed": False}
         assert calls == ["audit", "select", "audit", "recover"]
+    elif fault == "initial":
+        assert host.activate_authenticated_native_nginx(tmp_path, **release) == {
+            "status": "OWNED_DEDICATED_INITIAL_WAL_COMMIT_OBSERVED",
+            "nginx_active_verified": True, "nginx_enabled_verified": False,
+            "enablement_changed": False}
+        assert calls == ["audit", "select", "audit", "finish"]
     elif fault == "committed":
         assert host.activate_authenticated_native_nginx(tmp_path, **release) == {
             "status": "OWNED_DEDICATED_COMMITTED_START_OBSERVED",
@@ -1199,8 +1225,10 @@ def test_authenticated_activation_selects_dedicated_only_from_retained_evidence(
             host.activate_authenticated_native_nginx(tmp_path, **release)
         assert calls == (["audit", "select", "audit", "recover"] if fault == "bridge"
                          else ["audit", "select", "audit", "start"] if fault == "committed-bridge"
+                         else ["audit", "select", "audit", "finish"] if fault == "initial-bridge"
                          else ["audit", "select"] if fault in ("selection", "bad-selection",
-                                                               "no-wal", "committed-selection")
+                                                               "no-wal", "committed-selection",
+                                                               "initial-unclaimed", "initial-extra-pin")
                          else ["audit"])
     assert not locked and sorted(os.listdir(tmp_path)) == before
 
