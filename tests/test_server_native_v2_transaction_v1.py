@@ -5859,6 +5859,84 @@ def test_dedicated_worker_placement_pins_fresh_public(tmp_path, monkeypatch, fau
         assert public.exists() is (fault == "legacy-public")
 
 
+@pytest.mark.parametrize("fresh", [True, False])
+def test_fixed_policy_fixture_preserves_fresh_and_legacy_paths(monkeypatch, tmp_path, fresh):
+    from types import SimpleNamespace
+    from scripts import ci_selinux_nginx_egress_guest as guest
+
+    raw = b"compiled policy fixture"
+    digest = hashlib.sha256(raw).hexdigest()
+    pins = {"commit": "a"*40, "archive_sha256": "b"*64}
+    report = {"policy_sha256": digest}
+    (tmp_path / "pins.json").write_text(json.dumps(pins))
+    vendor = tmp_path / "vendor"
+    if not fresh:
+        vendor.write_bytes(b"vendor")
+    installed = False
+    calls = []
+    monkeypatch.setattr(guest, "guard", lambda: None)
+    monkeypatch.setattr(guest, "VENDOR", vendor)
+    monkeypatch.setattr(guest, "Path", lambda p: tmp_path if p == "/root/pr237-synthetic-fixture" else Path(p))
+    monkeypatch.setattr(guest.os, "getxattr", lambda *a: b"vendor label")
+    if fresh:
+        real_lexists = os.path.lexists
+        monkeypatch.setattr(os.path, "lexists", lambda p: False if p == "/etc/nginx" else real_lexists(p))
+    monkeypatch.setattr(guest, "authenticated_fixed_policy",
+                        lambda **kw: (raw, report) if kw == {"before_worker_placement": fresh}
+                        else pytest.fail("wrong policy scope"))
+    monkeypatch.setattr(guest, "_fixed_policy_inventory",
+                        lambda: {("100", "base", "pp")} | (
+                            {("400", guest.FIXED_MODULE, "pp")} if installed else set()))
+    monkeypatch.setattr(guest, "installed_modules",
+                        lambda: "base\\nrepocache_nginx\\n" if installed else "base\\n")
+    def observation(value):
+        assert installed and value == digest
+        return value
+    def readback(value):
+        if value != digest:
+            raise AssertionError("fixture mismatch")
+        return observation(value)
+    monkeypatch.setattr(guest, "verify_fixed_loaded_policy", readback)
+    compilation = {"source_sha": pins["commit"], "archive_sha256": pins["archive_sha256"],
+                   "policy_sha256": digest, "compiled_policy_sha256": digest,
+                   "signed_source_compilation_observed": True,
+                   "native_toolchain_provenance_verified": False,
+                   "authorizes_policy_installation": False, "authorizes_host_installation": False,
+                   "authorizes_nginx_activation": False, "runtime_selinux_policy_verified": False}
+    def fresh_install(assets, **kw):
+        nonlocal installed
+        assert fresh and assets == tmp_path / "assets" and kw == pins
+        changed = not installed
+        installed = True
+        calls.append("fresh")
+        return {**compilation, "status": "AUTHENTICATED_DEDICATED_POLICY_READY",
+                "policy_installation_changed": changed}
+    def compile_legacy(assets, **kw):
+        assert not fresh and assets == tmp_path / "assets" and kw == pins
+        calls.append("compile")
+        return raw, compilation
+    def command(*args, **kw):
+        nonlocal installed
+        if args == ("/usr/sbin/getsebool", "-a"):
+            return SimpleNamespace(stdout="unchanged")
+        assert not fresh and args[:4] == ("/usr/sbin/semodule", "-X", "400", "-i")
+        assert kw == {"timeout": 120} and Path(args[4]).read_bytes() == raw
+        calls.append("legacy-load")
+        installed = True
+        return SimpleNamespace(stdout="")
+    monkeypatch.setattr(installer, "_install_authenticated_fresh_dedicated_policy", fresh_install)
+    monkeypatch.setattr(installer, "_compile_authenticated_fixed_dedicated_policy", compile_legacy)
+    monkeypatch.setattr(installer, "_require_fixed_policy_tools", lambda: {"stable": True})
+    monkeypatch.setattr(installer, "_fixed_policy_tool_snapshot", lambda: {"stable": True})
+    monkeypatch.setattr(guest, "command", command)
+    original_temp = tempfile.TemporaryDirectory
+    monkeypatch.setattr(guest.tempfile, "TemporaryDirectory",
+                        lambda **kw: original_temp(prefix=kw["prefix"], dir=tmp_path))
+    assert guest.load_fixed_candidate_policy(before_worker_placement=fresh) == {
+        **report, "compiled_policy_sha256": digest}
+    assert calls == (["fresh", "fresh"] if fresh else ["compile", "legacy-load"])
+
+
 @pytest.mark.parametrize("fault", ["none", "digest", "alternate", "disabled", "absent",
                                    "unrelated-module", "owned-module-drift", "symlink", "extra-file", "write-mode",
                                    "inode-drift"])
