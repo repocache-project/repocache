@@ -5860,7 +5860,7 @@ def test_dedicated_worker_placement_pins_fresh_public(tmp_path, monkeypatch, fau
 
 
 @pytest.mark.parametrize("fault", ["none", "digest", "alternate", "disabled", "absent",
-                                   "inventory-drift", "symlink", "extra-file", "write-mode",
+                                   "unrelated-module", "owned-module-drift", "symlink", "extra-file", "write-mode",
                                    "inode-drift"])
 def test_fixed_loaded_policy_readback_refuses_unbound_module(tmp_path, monkeypatch, fault):
     from types import SimpleNamespace
@@ -5891,8 +5891,10 @@ def test_fixed_loaded_policy_readback_refuses_unbound_module(tmp_path, monkeypat
         calls.append(args)
         assert kwargs["timeout"] == 120
         if args == ("/usr/sbin/semodule", "-lfull"):
-            if fault == "inventory-drift" and calls.count(args) > 1:
+            if fault == "unrelated-module" and calls.count(args) > 1:
                 inventory.add((100, "unexpected", "pp"))
+            if fault == "owned-module-drift" and calls.count(args) > 1:
+                inventory.add((100, guest.FIXED_MODULE, "cil"))
             return SimpleNamespace(stdout=inventory_text().encode("ascii"), returncode=0)
         if args == ("/usr/sbin/semodule", "-l"):
             output = "base\n" if fault == "absent" else f"base\n{guest.FIXED_MODULE}\n"
@@ -5923,13 +5925,13 @@ def test_fixed_loaded_policy_readback_refuses_unbound_module(tmp_path, monkeypat
                 os.close(new)
             return data
         monkeypatch.setattr(stage, "_asset_bytes", replace_after_read)
-    if fault == "none":
+    if fault in ("none", "unrelated-module"):
         assert guest.verify_fixed_loaded_policy(expected) == expected
     else:
         with pytest.raises(AssertionError):
             guest.verify_fixed_loaded_policy(expected)
     assert len(calls) == (2 if fault in ("alternate", "disabled", "absent") else
-                          5 if fault in ("none", "inventory-drift") else 3)
+                          5 if fault in ("none", "unrelated-module", "owned-module-drift") else 3)
     assert not list(tmp_path.glob("repocache-policy-readback-*"))
 
 
