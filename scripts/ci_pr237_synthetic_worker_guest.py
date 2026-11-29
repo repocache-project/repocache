@@ -16,8 +16,11 @@ import sys
 import time
 
 def main() -> None:
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and
+            sys.argv[3] not in ("--isolated-selinux-policy", "--fresh-dedicated-policy")):
         raise SystemExit("Require exact independently assembled source and SHA")
+    isolated_policy = len(sys.argv) == 4 and sys.argv[3] == "--isolated-selinux-policy"
+    dedicated = len(sys.argv) == 4 and sys.argv[3] == "--fresh-dedicated-policy"
     source, combined_sha = Path(sys.argv[1]), sys.argv[2]
     assert source == Path("/home/pr237ci/combined")
     assert len(combined_sha) == 40 and all(x in "0123456789abcdef" for x in combined_sha)
@@ -85,28 +88,93 @@ def main() -> None:
     subprocess.run(["/usr/bin/openssl", "pkeyutl", "-sign", "-inkey", str(private),
                     "-rawin", "-in", str(manifest), "-out", str(sig)],
                    check=True, timeout=20, capture_output=True)
+    if isolated_policy:
+        # Supplementary fixture-only envelope, NOT a release inventory member.
+        # Bind the fixed policy source to the same synthetic signing identity,
+        # archive, source and exact signed unit. Never ship the policy installer.
+        from scripts.ci_selinux_nginx_egress_guest import guard, policy_manifest
+        guard()
+        # Only the policy bytes read from the independently assembled source
+        # are authorized. The root-private copy is what the later probe uses.
+        raw_policy = (source / "scripts/ci_selinux_nginx_egress_fixture.te").read_bytes()
+        assert 0 < len(raw_policy) <= 16384
+        policy = private_root / "isolated-policy.te"
+        policy.write_bytes(raw_policy)
+        policy.chmod(0o600)
+        envelope = private_root / "isolated-policy.json"
+        envelope.write_bytes(policy_manifest(
+            combined_sha, digest, hashlib.sha256(manifest.read_bytes()).hexdigest(),
+            hashlib.sha256((source_tree / stage_native_root_worker.UNIT_DIR /
+                            "repocache-nginx.service").read_bytes()).hexdigest(),
+            raw_policy))
+        envelope.chmod(0o600)
+        policy_sig = private_root / "isolated-policy.sig"
+        subprocess.run(["/usr/bin/openssl", "pkeyutl", "-sign", "-inkey", str(private),
+                        "-rawin", "-in", str(envelope), "-out", str(policy_sig)],
+                       check=True, timeout=20, capture_output=True)
+        policy_sig.chmod(0o600)
+        assert len(policy_sig.read_bytes()) == 64
     private.unlink()
     assert len(sig.read_bytes()) == 64
     pins = {"commit": combined_sha, "archive_sha256": digest}
+    if dedicated:
+        from scripts.ci_selinux_nginx_egress_guest import guard, load_fixed_candidate_policy
+        guard()
+        with (private_root / "pins.json").open("x", encoding="ascii") as out:
+            os.fchmod(out.fileno(), 0o600)
+            json.dump(pins, out, sort_keys=True)
+            out.flush()
+            os.fsync(out.fileno())
+    place = (install_native_root_worker._place_authenticated_fresh_dedicated_worker
+             if dedicated else install_native_root_worker.install_authenticated_worker)
+    status = ("AUTHENTICATED_DEDICATED_WORKER_FILES_PLACED" if dedicated
+              else "AUTHENTICATED_WORKER_FILES_PLACED")
 
     # A rejected synthetic detached signature MUST precede all host writes.
     signed = sig.read_bytes()
     sig.write_bytes(b"\x00" * 64)
     try:
         try:
-            install_native_root_worker.install_authenticated_worker(assets, **pins)
+            place(assets, **pins)
         except (signatures.SignatureError, stage_native_root_worker.WorkerStageError):
             pass
         else:
             raise AssertionError("Invalid synthetic publisher signature installed a worker")
         assert not Path("/var/lib/repocache").exists()
         assert not Path("/usr/libexec/repocache").exists()
+        if dedicated:
+            from scripts.ci_selinux_nginx_egress_guest import _fixed_policy_inventory
+            before = _fixed_policy_inventory()
+            try:
+                install_native_root_worker._install_authenticated_fresh_dedicated_policy(assets, **pins)
+            except (signatures.SignatureError, stage_native_root_worker.WorkerStageError):
+                pass
+            else:
+                raise AssertionError("Invalid synthetic signature loaded a policy")
+            assert _fixed_policy_inventory() == before
         print("PASS: actual root installer refused bad Ed25519 signature before worker/state placement")
     finally:
         sig.write_bytes(signed)
 
-    result = install_native_root_worker.install_authenticated_worker(assets, **pins)
-    assert result["status"] == "AUTHENTICATED_WORKER_FILES_PLACED"
+    if dedicated:
+        # A valid signed release is still insufficient without the exact
+        # compiled module. Refusal must precede any placement write.
+        try:
+            place(assets, **pins)
+        except stage_native_root_worker.WorkerStageError as error:
+            assert str(error) == "WORKER_PLACEMENT_DEDICATED_POLICY_INVENTORY_REFUSED", str(error)
+        else:
+            raise AssertionError("Missing dedicated policy accepted")
+        assert not Path("/var/lib/repocache").exists()
+        assert not Path("/usr/libexec/repocache").exists()
+        policy = load_fixed_candidate_policy(before_worker_placement=True)
+        with (private_root / "fresh-dedicated-policy.json").open("x") as out:
+            os.fchmod(out.fileno(), 0o600)
+            json.dump(policy, out, sort_keys=True)
+            out.flush()
+            os.fsync(out.fileno())
+    result = place(assets, **pins)
+    assert result["status"] == status
     assert result["authorizes_service_activation"] is False
     assert stage_native_root_worker.verify_installed_worker(assets, **pins)["status"] == "AUTHENTICATED_WORKER_FILES_MATCH"
     print("PASS: synthetic-signature authenticated real native worker+systemd units placed; exact readback")
@@ -116,8 +184,8 @@ def main() -> None:
              Path("/etc/systemd/system/repocache-control.socket")]
     tracked = [worker, *units]
     saved = [(p.stat().st_ino, p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).hexdigest()) for p in tracked]
-    second = install_native_root_worker.install_authenticated_worker(assets, **pins)
-    assert second["status"] == "AUTHENTICATED_WORKER_FILES_PLACED"
+    second = place(assets, **pins)
+    assert second["status"] == status
     assert [(p.stat().st_ino, p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).hexdigest())
             for p in tracked] == saved
     print("PASS: real repeated authenticated worker placement is byte/inode/mtime idempotent")
@@ -176,9 +244,35 @@ def main() -> None:
     assert state.is_dir()
     completed = list(state.glob(".native-worker-placement.complete-*"))
     assert len(completed) == 1 and completed[0].stat().st_size == 0
-    with (private_root / "pins.json").open("w", encoding="ascii") as out:
-        json.dump(pins, out, sort_keys=True)
-    (private_root / "pins.json").chmod(0o600)
+    if dedicated:
+        from repocache.server_protected_namespace_bootstrap_v1 import (
+            _DEDICATED_WORKER_CLAIM, _DEDICATED_PUBLIC_CONTEXT,
+        )
+        claim = state / _DEDICATED_WORKER_CLAIM
+        public_dir = state.parent / "public"
+        assert claim.is_file() and not list(public_dir.iterdir())
+        assert os.getxattr(public_dir, "security.selinux").rstrip(b"\0") == _DEDICATED_PUBLIC_CONTEXT
+        with (private_root / "fresh-dedicated-claim-sha256.txt").open("x") as out:
+            os.fchmod(out.fileno(), 0o600)
+            out.write(hashlib.sha256(claim.read_bytes()).hexdigest() + "\n")
+            out.flush()
+            os.fsync(out.fileno())
+        assert not result["runtime_selinux_policy_verified"]
+        assert not result["native_toolchain_provenance_verified"]
+        assert not result["authorizes_policy_installation"]
+        assert not result["authorizes_nginx_activation"]
+        try:
+            install_native_root_worker.install_authenticated_worker(assets, **pins)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Legacy placement adopted dedicated namespace")
+        assert not Path("/etc/nginx").exists() and not Path("/usr/sbin/nginx").exists()
+        print("PASS: fresh real-root dedicated placement, exact signed policy, durable claim, repeat and legacy refusal")
+    else:
+        with (private_root / "pins.json").open("x", encoding="ascii") as out:
+            os.fchmod(out.fileno(), 0o600)
+            json.dump(pins, out, sort_keys=True)
     print("PASS: real installed native worker signed-fixture audit, safe units unloaded/inactive")
     print("synthetic_archive_sha256=" + digest)
     print("combined_source_sha=" + combined_sha)

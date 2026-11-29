@@ -81,10 +81,20 @@ def accounts() -> None:
     assert pwd.getpwnam("repocache").pw_uid != 0
 
 
-def synthetic_local_tls(distribution: str) -> tuple[Path, Path]:
+def synthetic_local_tls(distribution: str, *, dedicated: bool = False) -> tuple[Path, Path]:
     """Make a short-lived private CA, trusted by this discarded guest only."""
+    if type(dedicated) is not bool or (dedicated and distribution != "almalinux"):
+        raise AssertionError("Dedicated TLS fixture requires AlmaLinux")
+    if dedicated:
+        from scripts.ci_selinux_nginx_egress_guest import guard
+        guard()
     directory = Path("/etc/repocache/tls")
-    directory.mkdir(mode=0o755, exist_ok=False)
+    directory.mkdir(mode=0o700 if dedicated else 0o755, exist_ok=False)
+    if dedicated:
+        directory.chmod(0o700)
+        original_directory = directory.lstat()
+        assert stat.S_ISDIR(original_directory.st_mode)
+        assert (original_directory.st_uid, original_directory.st_gid) == (0, 0)
     cert = directory / "example-chain.pem"
     key = directory / "example-key.pem"
     ca_key = FIXTURE / "pr237-tls-ca-key.pem"
@@ -129,7 +139,40 @@ def synthetic_local_tls(distribution: str) -> tuple[Path, Path]:
         dest.write_bytes(ca.read_bytes())
         dest.chmod(0o644)
         command("/usr/bin/update-ca-trust", "extract", timeout=60)
-        command("/usr/sbin/restorecon", "-R", str(directory))
+        if not dedicated:
+            command("/usr/sbin/restorecon", "-R", str(directory))
+        else:
+            from contextlib import ExitStack
+            from repocache.server_protected_namespace_bootstrap_v1 import _DEDICATED_PUBLIC_CONTEXT
+            # Only fixture-created inodes in a new private directory.
+            # Never relabel an existing operator TLS installation.
+            with ExitStack() as stack:
+                parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                stack.callback(os.close, parent)
+                before = os.fstat(parent)
+                assert (before.st_dev, before.st_ino) == (
+                    original_directory.st_dev, original_directory.st_ino)
+                assert set(os.listdir(parent)) == {cert.name, key.name}
+                for leaf, mode in ((cert.name, 0o644), (key.name, 0o600)):
+                    fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                 dir_fd=parent)
+                    stack.callback(os.close, fd)
+                    info = os.fstat(fd)
+                    assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                    assert (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (0, 0, mode)
+                    assert info.st_dev == before.st_dev
+                    assert set(os.listxattr(fd)) == {"security.selinux"}
+                    os.setxattr(fd, "security.selinux", _DEDICATED_PUBLIC_CONTEXT + b"\0")
+                    assert os.getxattr(fd, "security.selinux").rstrip(b"\0") == _DEDICATED_PUBLIC_CONTEXT
+                    named = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
+                    assert (named.st_dev, named.st_ino) == (info.st_dev, info.st_ino)
+                    os.fsync(fd)
+                assert set(os.listxattr(parent)) == {"security.selinux"}
+                os.setxattr(parent, "security.selinux", _DEDICATED_PUBLIC_CONTEXT + b"\0")
+                os.fchmod(parent, 0o755)
+                os.fsync(parent)
+                assert os.getxattr(parent, "security.selinux").rstrip(b"\0") == _DEDICATED_PUBLIC_CONTEXT
+                guard()
     assert (stat.S_IMODE(key.stat().st_mode), key.stat().st_uid) == (0o600, 0)
     assert (stat.S_IMODE(cert.stat().st_mode), cert.stat().st_uid) == (0o644, 0)
     return cert, key
@@ -378,7 +421,7 @@ def main(distribution: str) -> None:
             )
             for line in logs.stdout.splitlines()[-50:]:
                 for code in re.findall(
-                    r"(?:NATIVE_ROOT_CONTROL|ROOT_CONTROL|NATIVE_HOST|FIXED_REQUEST)_[A-Z0-9_]{2,100}",
+                    r"(?:NATIVE_ROOT_CONTROL|ROOT_CONTROL|NATIVE_HOST|FIXED_REQUEST|NATIVE_V2)_[A-Z0-9_]{2,100}",
                     line,
                 ):
                     print("NATIVE_SOCKET_DIAGNOSTIC: " + code, flush=True)
