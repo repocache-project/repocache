@@ -468,9 +468,10 @@ def _observe_fixed_dedicated_policy(expected_sha256: str) -> dict:
                    != {("400", module, "pp")}
                 or sum(row[0] == module for row in enabled) != 1):
             _reject("DEDICATED_POLICY_INVENTORY_REFUSED")
-        return frozenset(full), frozenset(enabled)
+        # Only the owned module is a product identity. Other modules are
+        # managed by the OS/admin, not by this installer.
 
-    before = inventory()
+    inventory()
     try:
         # Fixed local name and a newly created root-only directory. No
         # semodule install, enable, disable, reload or rebuild operation.
@@ -514,8 +515,7 @@ def _observe_fixed_dedicated_policy(expected_sha256: str) -> dict:
                     _reject("DEDICATED_POLICY_MODULE_REFUSED")
     except OSError:
         _reject("DEDICATED_POLICY_OBSERVATION_FAILED")
-    if inventory() != before:
-        _reject("DEDICATED_POLICY_INVENTORY_CHANGED")
+    inventory()
     labels.finish()
     require_native_host_preconditions()
     return {

@@ -1528,7 +1528,8 @@ def test_initial_pending_installer_pins_phase_and_successor(monkeypatch, tmp_pat
 @pytest.mark.parametrize("fault", [
     "none", "invalid-digest", "debian", "disabled", "alternate-priority",
     "missing-enabled", "duplicate", "digest", "extra", "symlink", "writable",
-    "inventory-drift", "failed-command", "timeout", "label-drift", "workspace-drift",
+    "unrelated-module", "owned-module-drift", "enabled-drift",
+    "failed-command", "timeout", "label-drift", "workspace-drift",
 ])
 def test_installer_compiled_policy_observation_is_readonly_and_exact(monkeypatch, fault):
     from types import SimpleNamespace
@@ -1565,10 +1566,16 @@ def test_installer_compiled_policy_observation_is_readonly_and_exact(monkeypatch
                 output += b"100 repocache_nginx pp\n"
             elif fault == "duplicate":
                 output += b"400 repocache_nginx pp\n"
-            elif fault == "inventory-drift" and calls.count(args) > 1:
+            elif fault == "unrelated-module" and calls.count(args) > 1:
                 output += b"100 other pp\n"
+            elif fault == "owned-module-drift" and calls.count(args) > 1:
+                output += b"100 repocache_nginx pp\n"
         elif args == ("-l",):
             output = b"base\nrepocache_nginx\n" if fault != "missing-enabled" else b"base\n"
+            if fault == "enabled-drift" and calls.count(args) > 1:
+                output = b"base\n"
+            if fault == "unrelated-module" and calls.count(args) > 1:
+                output += b"other\n"
         else:
             assert args == ("-X", "400", "--hll", "-E", "repocache_nginx")
             path = Path(kw["cwd"])
@@ -1588,7 +1595,7 @@ def test_installer_compiled_policy_observation_is_readonly_and_exact(monkeypatch
         return SimpleNamespace(stdout=output, returncode=1 if fault == "failed-command" else 0)
 
     monkeypatch.setattr(install.subprocess, "run", run)
-    if fault == "none":
+    if fault in ("none", "unrelated-module"):
         report = install._observe_fixed_dedicated_policy(digest)
         assert report["stored_hll_verified"] is True
         assert report["compiled_policy_sha256"] == digest and report["enabled_priority"] == 400
