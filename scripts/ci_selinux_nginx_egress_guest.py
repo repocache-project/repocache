@@ -287,7 +287,7 @@ def verify_fixed_loaded_policy(expected_sha256):
 
 
 def load_fixed_candidate_policy(*, before_worker_placement=False):
-    """Guarded VM-only module installation; retain it through reboot proof."""
+    """Exercise the actual private installer policy phase in a guarded VM."""
     guard()
     raw, report = authenticated_fixed_policy(before_worker_placement=before_worker_placement)
     before = installed_modules()
@@ -306,36 +306,21 @@ def load_fixed_candidate_policy(*, before_worker_placement=False):
     from scripts import install_native_root_worker as native
     root = Path("/root/pr237-synthetic-fixture")
     pins = json.loads((root / "pins.json").read_bytes())
-    tool_snapshot = native._require_fixed_policy_tools()
-    compiled_bytes, compilation = native._compile_authenticated_fixed_dedicated_policy(
-        root / "assets", **pins)
-    digest = hashlib.sha256(compiled_bytes).hexdigest()
+    assert before_worker_placement
+    compilation = native._install_authenticated_fresh_dedicated_policy(root / "assets", **pins)
+    digest = compilation["compiled_policy_sha256"]
+    assert compilation["status"] == "AUTHENTICATED_DEDICATED_POLICY_READY"
+    assert compilation["policy_installation_changed"] is True
     assert compilation["policy_sha256"] == hashlib.sha256(raw).hexdigest() == report["policy_sha256"]
-    assert compilation["compiled_policy_sha256"] == digest
     assert compilation["source_sha"] == pins["commit"]
     assert compilation["archive_sha256"] == pins["archive_sha256"]
     assert compilation["signed_source_compilation_observed"]
-    assert not compilation["native_toolchain_provenance_verified"]
-    assert not compilation["authorizes_policy_installation"]
-    assert not compilation["authorizes_host_installation"]
     assert not compilation["authorizes_nginx_activation"]
-    assert not compilation["runtime_selinux_policy_verified"]
-    # Only this marked VM fixture installs the compiled module.
-    with tempfile.TemporaryDirectory(prefix="repocache-signed-policy-", dir="/var/lib") as place:
-        compiled = Path(place) / (FIXED_MODULE + ".pp")
-        with compiled.open("xb") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            stream.write(compiled_bytes)
-            stream.flush()
-            os.fsync(stream.fileno())
-        assert compiled.read_bytes() == compiled_bytes
-        assert _fixed_policy_inventory() == before_full
-        command("/usr/sbin/semodule", "-X", "400", "-i", str(compiled), timeout=120)
-        assert hashlib.sha256(compiled.read_bytes()).hexdigest() == digest
+    repeated = native._install_authenticated_fresh_dedicated_policy(root / "assets", **pins)
+    assert repeated == {**compilation, "policy_installation_changed": False}
+    print("PASS: authenticated installer loads only the fixed module and verifies exact repeat without reload", flush=True)
     assert _fixed_policy_inventory() == before_full | {("400", FIXED_MODULE, "pp")}
     assert verify_fixed_loaded_policy(digest) == digest
-    assert native._fixed_policy_tool_snapshot() == tool_snapshot
-    print("PASS: fixed distro-owned SELinux tools unchanged across compile and load", flush=True)
     try:
         verify_fixed_loaded_policy("0" * 64)
     except AssertionError:

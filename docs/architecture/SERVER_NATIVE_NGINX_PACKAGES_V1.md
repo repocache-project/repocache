@@ -2184,10 +2184,16 @@ fresh NGINX footprint checks around placement. Digest-only actual-root
 placement is still refused. The private entry requires the exact already
 loaded module; it cannot install policy or activate a service and makes no
 claim of full transitive toolchain or effective kernel-policy attestation.
-A separate fresh disposable enforcing VM loads the synthetic signed policy
-under the existing test guard before worker placement, exercises negative
-signature and missing-policy refusal, repeated placement, legacy refusal,
-real DNF installation and post-reboot readback. The existing legacy and
+The private fresh-policy installer now loads the fixed authenticated module
+through native semodule, before worker placement. It refuses foreign host
+footprints and verifies an exact existing module without replacing it.
+The operation requires exclusive administrator maintenance; semodule owns
+its native store transaction, not an external no-replace lock. On ambiguous
+failure it leaves the module untouched for exact readback or diagnosis on
+retry, never blindly removes or overwrites policy. The disposable enforcing
+VM invokes this actual installer phase and exercises signature refusal,
+missing-policy refusal, read-only exact retry, placement, legacy refusal,
+real DNF installation and post-reboot readback. No public command is added. The existing legacy and
 activation campaigns remain unchanged in scope. Full initial-generation
 service activation and finalization remain to be demonstrated.
 

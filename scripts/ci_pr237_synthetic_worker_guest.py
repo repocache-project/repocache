@@ -142,6 +142,16 @@ def main() -> None:
             raise AssertionError("Invalid synthetic publisher signature installed a worker")
         assert not Path("/var/lib/repocache").exists()
         assert not Path("/usr/libexec/repocache").exists()
+        if dedicated:
+            from scripts.ci_selinux_nginx_egress_guest import _fixed_policy_inventory
+            before = _fixed_policy_inventory()
+            try:
+                install_native_root_worker._install_authenticated_fresh_dedicated_policy(assets, **pins)
+            except (signatures.SignatureError, stage_native_root_worker.WorkerStageError):
+                pass
+            else:
+                raise AssertionError("Invalid synthetic signature loaded a policy")
+            assert _fixed_policy_inventory() == before
         print("PASS: actual root installer refused bad Ed25519 signature before worker/state placement")
     finally:
         sig.write_bytes(signed)

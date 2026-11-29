@@ -2052,6 +2052,94 @@ def test_fixed_rpm_file_inventory_remains_bounded_to_nginx(monkeypatch, tmp_path
             assert not calls
     assert not list(work.iterdir())
 
+@pytest.mark.skipif(os.geteuid() != 0, reason="requires disposable root-owned workspace")
+@pytest.mark.parametrize("fault", [
+    "fresh", "repeat", "debian", "signature", "foreign", "process",
+    "compile", "tool-drift", "inventory", "foreign-module", "race",
+    "command", "readback",
+])
+def test_fresh_signed_policy_installer_uses_native_store_without_replacement(monkeypatch, tmp_path, fault):
+    from types import SimpleNamespace
+    from repocache import server_native_nginx_ownership_v1 as ownership
+
+    raw = b"compiled signed policy"
+    digest = hashlib.sha256(raw).hexdigest()
+    pins = dict(commit="a"*40, archive_sha256="b"*64)
+    report = {**dict(source_sha=pins["commit"], archive_sha256=pins["archive_sha256"]),
+              "signed_source_compilation_observed": fault != "compile",
+              "compiled_policy_sha256": digest, "authorizes_nginx_activation": False}
+    installed = fault in ("repeat", "foreign-module")
+    calls = []
+    inventories = []
+    foreign = tmp_path / "foreign"
+    if fault == "foreign":
+        foreign.symlink_to(tmp_path / "missing")
+    real_lstat = os.lstat
+    def lstat(path, *args, **kwargs):
+        if str(path).startswith(("/var/lib/repocache", "/usr/libexec/repocache",
+                                 "/run/repocache", "/etc/systemd/system/repocache")):
+            raise FileNotFoundError
+        return real_lstat(path, *args, **kwargs)
+    monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.setattr(ownership, "_NGINX_MARKERS", (str(foreign),))
+    monkeypatch.setattr(ownership, "_scan_nginx_process_footprint",
+                        lambda: "PROCESS_SCAN_UNVERIFIED" if fault == "process"
+                        else "PROCESS_NGINX_NOT_OBSERVED")
+    monkeypatch.setattr(install, "_native_distro", lambda: "debian" if fault == "debian" else "almalinux")
+    monkeypatch.setattr(install, "require_native_host_preconditions", lambda: None)
+    monkeypatch.setattr(install, "_Labels", lambda *a, **kw: SimpleNamespace(finish=lambda: None))
+    monkeypatch.setattr(install, "_systemd_unit_paths", lambda: ("/etc/systemd/system",))
+    monkeypatch.setattr(install, "_reject_conflicting_units", lambda *a: None)
+    def authenticate(assets, **kw):
+        calls.append("signature")
+        if fault == "signature":
+            raise stage.WorkerStageError("fixture bad signature")
+    monkeypatch.setattr(stage, "_authenticated_payloads", authenticate)
+    monkeypatch.setattr(install, "_require_fixed_policy_tools", lambda: {"tools": "stable"})
+    monkeypatch.setattr(install, "_fixed_policy_tool_snapshot",
+                        lambda: {} if fault == "tool-drift" else {"tools": "stable"})
+    monkeypatch.setattr(install, "_compile_authenticated_fixed_dedicated_policy",
+                        lambda *a, **kw: (raw, report))
+
+    def native(argv, work):
+        nonlocal installed
+        if argv == ["/usr/sbin/semodule", "-lfull"]:
+            inventories.append(True)
+            if fault == "inventory":
+                return "bad inventory"
+            if fault == "race" and len(inventories) > 1:
+                installed = True
+            return "100 base pp\n" + ("400 repocache_nginx pp\n" if installed else "")
+        assert argv == ["/usr/sbin/semodule", "-X", "400", "-i", str(work / "repocache_nginx.pp")]
+        assert not installed and (work / "repocache_nginx.pp").read_bytes() == raw
+        calls.append("install")
+        installed = True
+        if fault == "command":
+            raise stage.WorkerStageError("fixture ambiguous native failure")
+        return ""
+    monkeypatch.setattr(install, "_native_package_command", native)
+    def observe(value):
+        assert value == digest and installed
+        calls.append("readback")
+        if fault in ("foreign-module", "readback"):
+            raise stage.WorkerStageError("fixture compiled module mismatch")
+        return {"compiled_policy_sha256": digest, "stored_hll_verified": True, "enabled_priority": 400}
+    monkeypatch.setattr(install, "_observe_fixed_dedicated_policy", observe)
+
+    if fault in ("fresh", "repeat"):
+        result = install._install_authenticated_fresh_dedicated_policy(tmp_path, **pins)
+        assert result == {**report, "status": "AUTHENTICATED_DEDICATED_POLICY_READY",
+                          "policy_installation_changed": fault == "fresh"}
+        assert calls == (["signature", "install", "readback"] if fault == "fresh"
+                         else ["signature", "readback"])
+    else:
+        with pytest.raises(stage.WorkerStageError):
+            install._install_authenticated_fresh_dedicated_policy(tmp_path, **pins)
+        assert ("install" in calls) is (fault in ("command", "readback"))
+        if fault in ("debian", "foreign", "process"):
+            assert not calls
+
+
 @pytest.mark.parametrize("fault", [
     None, "distro", "host", "release", "receipt", "config", "foreign", "inaccessible",
     "process", "tools", "tool-drift", "compile", "wrong-worker",

@@ -769,6 +769,102 @@ def _authenticated_dedicated_placement_boundary(
         require_fresh_footprint=True)
 
 
+def _install_authenticated_fresh_dedicated_policy(
+    assets: Path, *, commit: str, archive_sha256: str,
+) -> dict:
+    """Private fresh-host phase: load only the fixed signed SELinux module.
+
+    Run as the trusted root installer during exclusive host maintenance.
+    Native semodule owns its store transaction; do not race an independent
+    administrator's policy changes. Never replace a mismatching module or
+    remove policy on an ambiguous failure. An exact preloaded module can
+    be verified on retry before worker placement, without loading it again.
+    """
+    from repocache.server_native_nginx_ownership_v1 import (
+        _NGINX_MARKERS, _scan_nginx_process_footprint,
+    )
+    if _native_distro() != "almalinux":
+        _reject("DEDICATED_POLICY_TARGET_REFUSED")
+    require_native_host_preconditions()
+    labels = _Labels("almalinux", dedicated=True)
+
+    def fresh():
+        require_native_host_preconditions()
+        labels.finish()
+        for path in (*_NGINX_MARKERS, "/var/lib/repocache",
+                     "/usr/libexec/repocache", "/run/repocache",
+                     *("/etc/systemd/system/" + name for name in stage.UNITS)):
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                _reject("NATIVE_NGINX_FOREIGN_FOOTPRINT")
+            _reject("NATIVE_NGINX_FOREIGN_FOOTPRINT")
+        _reject_conflicting_units(Path("/"), _systemd_unit_paths())
+        if _scan_nginx_process_footprint() != "PROCESS_NGINX_NOT_OBSERVED":
+            _reject("NATIVE_NGINX_FOREIGN_FOOTPRINT")
+
+    fresh()
+    # Authentication is deliberately before executing native build tools.
+    stage._authenticated_payloads(assets, commit=commit,
+                                  archive_sha256=archive_sha256, system=None)
+    tools = _require_fixed_policy_tools()
+    compiled, report = _compile_authenticated_fixed_dedicated_policy(
+        assets, commit=commit, archive_sha256=archive_sha256)
+    digest = hashlib.sha256(compiled).hexdigest()
+    if (report.get("signed_source_compilation_observed") is not True
+            or report.get("source_sha") != commit
+            or report.get("archive_sha256") != archive_sha256
+            or report.get("compiled_policy_sha256") != digest):
+        _reject("DEDICATED_POLICY_COMPILATION_REFUSED")
+
+    def boundary():
+        fresh()
+        if _fixed_policy_tool_snapshot() != tools:
+            _reject("DEDICATED_POLICY_NATIVE_TOOL_CHANGED")
+
+    with tempfile.TemporaryDirectory(prefix="repocache-policy-install-", dir="/var/tmp") as place:
+        work = Path(place)
+        if not _native_workspace_is_root_owned(work) or any(work.iterdir()):
+            _reject("DEDICATED_POLICY_WORKSPACE_REFUSED")
+
+        def present():
+            raw = _native_package_command(["/usr/sbin/semodule", "-lfull"], work)
+            rows = [tuple(line.split()) for line in raw.splitlines() if line.strip()]
+            if (not rows or len(rows) != len(set(rows))
+                    or any(len(row) < 3 or not row[0].isascii()
+                           or not row[0].isdecimal() for row in rows)):
+                _reject("DEDICATED_POLICY_INVENTORY_REFUSED")
+            return any(row[1] == "repocache_nginx" for row in rows)
+
+        boundary()
+        changed = not present()
+        if changed:
+            with ExitStack() as stack:
+                directory = os.open(work, stage._DIRECTORY)
+                stack.callback(os.close, directory)
+                leaf = "repocache_nginx.pp"
+                stage._write(directory, leaf, compiled, 0o600)
+                boundary()
+                if (stage._asset_bytes(directory, leaf, 4 * 1024 * 1024,
+                                       installed_mode=0o600) != compiled
+                        or present()):
+                    _reject("DEDICATED_POLICY_INSTALL_REFUSED")
+                _native_package_command(
+                    ["/usr/sbin/semodule", "-X", "400", "-i", str(work / leaf)], work)
+        # On failure, leave the native transaction result intact. A retry
+        # must verify the exact signed module, never blindly replace it.
+        observed = _observe_fixed_dedicated_policy(digest)
+        if (observed.get("stored_hll_verified") is not True
+                or observed.get("enabled_priority") != 400
+                or observed.get("compiled_policy_sha256") != digest):
+            _reject("DEDICATED_POLICY_LOADED_MODULE_REFUSED")
+        boundary()
+    return {**report, "status": "AUTHENTICATED_DEDICATED_POLICY_READY",
+            "policy_installation_changed": changed}
+
+
 def _place_authenticated_fresh_dedicated_worker(
     assets: Path, *, commit: str, archive_sha256: str,
 ) -> dict:
