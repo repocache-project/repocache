@@ -20,6 +20,10 @@ SHA = "9" * 40
 TARGETS = ("almalinux10-py312", "debian13-py313")
 
 
+def _main_ref(sha=SHA):
+    return {"ref": "refs/heads/main", "object": {"type": "commit", "sha": sha}}
+
+
 def _pins(role):
     lock = ROOT / "deps" / (role + "-wheels.lock")
     return {
@@ -178,11 +182,11 @@ def test_stale_main_refuses_submission_before_post(monkeypatch):
     recorded = []
     def mock_api(token, path, payload=None):
         recorded.append((path, payload))
-        return {"commit": {"sha": "0" * 40}}
+        return _main_ref("0" * 40)
     monkeypatch.setattr(module, "github_api", mock_api)
     with pytest.raises(GraphRefused, match="advanced"):
         submit(graphs, SHA)
-    assert len(recorded) == 1 and recorded[0][1] is None
+    assert recorded == [("/repos/repocache-project/repocache/git/ref/heads/main", None)]
 
 
 def test_exact_main_single_atomic_post(monkeypatch):
@@ -197,7 +201,8 @@ def test_exact_main_single_atomic_post(monkeypatch):
     posts = []
     def mock_api(token, path, payload=None):
         if payload is None:
-            return {"commit": {"sha": SHA}}
+            assert path == "/repos/repocache-project/repocache/git/ref/heads/main"
+            return _main_ref()
         posts.append((path, payload))
         return {"result": "SUCCESS"}
     monkeypatch.setattr(module, "github_api", mock_api)
@@ -239,7 +244,11 @@ def test_workflow_uses_strict_job_scoped_write_boundary():
     assert "SNAPSHOT_B64: ${{ needs.preflight.outputs.snapshot_b64 }}" in publish
     assert "python3 - <<'PY'" in publish
     assert 'response.get("result") == "SUCCESS"' in publish
-    assert 'branch["commit"].get("sha") == sha' in publish
+    assert 'api(token, "/git/ref/heads/main")' in publish
+    assert '"/branches/main"' not in publish
+    assert 'ref.get("ref") == "refs/heads/main"' in publish
+    assert 'ref["object"].get("type") == "commit"' in publish
+    assert 'ref["object"].get("sha") == sha' in publish
 
 
 def test_reviewed_edge_contract_rejects_fictional_in_lock_relationship():
@@ -284,7 +293,8 @@ def test_publisher_requires_explicit_success_not_accepted(
         assert token == "test-token-never-log"
         actual_calls.append((path, payload))
         if payload is None:
-            return {"commit": {"sha": SHA}}
+            assert path == "/repos/repocache-project/repocache/git/ref/heads/main"
+            return _main_ref()
         return {"result": api_result}
 
     monkeypatch.setattr(module, "github_api", mock_api)
@@ -412,8 +422,17 @@ def test_github_api_transport_errors_never_echo_token(monkeypatch, error_kind):
     assert "test-token-never-log" not in str(error.value)
 
 
-@pytest.mark.parametrize("invalid", [[], None, "malformed", {"commit": []}])
-def test_mocked_branch_response_must_be_object_with_commit(monkeypatch, invalid):
+@pytest.mark.parametrize("invalid", [
+    [], None, "malformed", {}, {"commit": {"sha": SHA}},
+    {"ref": "refs/heads/main", "object": []},
+    {"ref": "refs/heads/main", "object": {"sha": SHA}},
+    {"ref": "refs/heads/main", "object": {"type": "tag", "sha": SHA}},
+    {"ref": "refs/heads/other", "object": {"type": "commit", "sha": SHA}},
+    {"object": {"type": "commit", "sha": SHA}},
+    {"ref": "refs/heads/main", "object": {"type": "commit"}},
+    _main_ref("0" * 40),
+])
+def test_mocked_ref_response_must_name_exact_main_commit(monkeypatch, invalid):
     graphs = [_graph(t) for t in TARGETS]
     for key, value in {
         "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
@@ -422,10 +441,16 @@ def test_mocked_branch_response_must_be_object_with_commit(monkeypatch, invalid)
     }.items():
         monkeypatch.setenv(key, value)
     import scripts.ci_dependency_graph_submit_v05 as module
-    monkeypatch.setattr(module, "github_api",
-                        lambda token, path, payload=None: invalid)
+    calls = []
+
+    def mock_api(token, path, payload=None):
+        calls.append((path, payload))
+        return invalid
+
+    monkeypatch.setattr(module, "github_api", mock_api)
     with pytest.raises(GraphRefused, match="advanced"):
         submit(graphs, SHA)
+    assert calls == [("/repos/repocache-project/repocache/git/ref/heads/main", None)]
 
 def test_unfiltered_protected_main_dependency_gates_are_fail_closed():
     """Branch-required candidates are stable jobs in the unfiltered Tests run."""
@@ -527,6 +552,10 @@ def test_unprivileged_preflight_exports_complete_atomic_payload(monkeypatch, tmp
     "bad-scanned-type", "bad-scanned-format", "bool-version", "json-nan",
     "duplicate-json-key", "missing-token",
     "api-http-202", "api-bad-json", "api-nonobject", "api-oversized",
+    "ref-wrong-name", "ref-missing-name", "ref-wrong-type",
+    "ref-missing-type", "ref-malformed-object", "ref-missing-sha",
+    "ref-legacy-branch", "ref-oversized", "ref-duplicate-key",
+    "ref-malformed-json", "ref-nonobject", "ref-unexpected-status",
     "api-http-error", "api-transport-error", "api-redirect",
     "api-nan-response", "api-duplicate-response-key", "oversized-handoff",
     "impossible-calendar", "impossible-clock", "year-zero",
@@ -668,8 +697,44 @@ def test_actionless_write_job_refuses_bad_states(
                 )
                 raise AssertionError("Redirect must be refused")
             if request.data is None:
-                branch_sha = "0" * 40 if situation == "stale" else SHA
-                return Response(200, json.dumps({"commit": {"sha": branch_sha}}).encode())
+                assert request.get_method() == "GET"
+                # A verbose branch response after a large signed squash exceeds
+                # the retained bound; only the compact exact-ref GET may pass.
+                if request.full_url.endswith("/branches/main"):
+                    verbose = {"commit": {"sha": SHA, "message": "x" * 65534}}
+                    return Response(200, json.dumps(verbose).encode()[:20001])
+                assert request.full_url == (
+                    "https://api.github.com/repos/repocache-project/repocache/git/ref/heads/main"
+                )
+                ref = _main_ref("0" * 40 if situation == "stale" else SHA)
+                if situation == "ref-wrong-name":
+                    ref["ref"] = "refs/heads/other"
+                elif situation == "ref-missing-name":
+                    del ref["ref"]
+                elif situation == "ref-wrong-type":
+                    ref["object"]["type"] = "tag"
+                elif situation == "ref-missing-type":
+                    del ref["object"]["type"]
+                elif situation == "ref-malformed-object":
+                    ref["object"] = []
+                elif situation == "ref-missing-sha":
+                    del ref["object"]["sha"]
+                elif situation == "ref-legacy-branch":
+                    ref = {"commit": {"sha": SHA}}
+                raw_ref = json.dumps(ref).encode()
+                if situation == "ref-oversized":
+                    raw_ref += b" " * (20001 - len(raw_ref))
+                elif situation == "ref-duplicate-key":
+                    raw_ref = b'{"ref":"refs/heads/other",' + raw_ref[1:]
+                elif situation == "ref-malformed-json":
+                    raw_ref = b'{"ref":'
+                elif situation == "ref-nonobject":
+                    raw_ref = b'[]'
+                return Response(202 if situation == "ref-unexpected-status" else 200, raw_ref)
+            assert request.full_url == (
+                "https://api.github.com/repos/repocache-project/repocache/dependency-graph/snapshots"
+            )
+            assert request.get_method() == "POST"
             if situation == "api-http-202":
                 return Response(202, b'{"result":"SUCCESS"}')
             if situation == "api-bad-json":
@@ -701,7 +766,9 @@ def test_actionless_write_job_refuses_bad_states(
         output = capsys.readouterr()
         assert "mock-token-never-log" not in output.out + output.err
         assert "PASS:" not in output.out
-        if situation in ("stale", "accepted", "api-http-202",
+        if situation.startswith("ref-"):
+            assert len(calls) == 1 and calls[0][1:] == ("GET", None)
+        elif situation in ("stale", "accepted", "api-http-202",
                          "api-bad-json", "api-nonobject", "api-oversized",
                          "api-nan-response", "api-duplicate-response-key"):
             assert len(calls) == (1 if situation == "stale" else 2)
@@ -835,7 +902,7 @@ def test_inline_http_and_handoff_negative_fixtures_are_mutation_sensitive(
             def open(self, request, timeout):
                 calls.append(request.get_method())
                 if request.data is None:
-                    return Response(200, json.dumps({"commit": {"sha": SHA}}).encode())
+                    return Response(200, json.dumps(_main_ref()).encode())
                 return Response(201, answer)
 
         monkeypatch.setattr(urllib.request, "build_opener", lambda *args: Opener())

@@ -254,6 +254,15 @@ automatically discovered dependencies. An inaccurate graph blocks #81.
    response, expected inventory and incorrect graph readback. A workflow
    revert cannot be assumed to delete or restore a graph snapshot.
 
+The pre-POST check reads the compact exact Git reference
+(`GET /git/ref/heads/main`) and requires `refs/heads/main`, object type
+`commit` and the exact evaluated SHA. It deliberately avoids
+`GET /branches/main`, which can include a large signed squash commit and
+exceed the existing 20,000-byte response limit (#478, A4-R1).
+Malformed, oversized or stale responses fail closed before any POST.
+The response limit, restricted write-token boundary and exact snapshot
+validation remain unchanged.
+
 The pre-POST check of current main and the POST are separate HTTP requests:
 main can advance between them (TOCTOU). After any authorized submission,
 compare the returned snapshot SHA and current protected-main revision;
