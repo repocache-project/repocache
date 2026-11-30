@@ -63,7 +63,11 @@ The current active exact-branch queue ruleset #26753319 uses **squash**, single-
 
 For any future lane, obtain separate ruleset-change approval only after its own `merge_group` triggers, required checks, target identity and acceptance gates are verified. Do not treat `integration/v*` as an eligible queue wildcard. Preserve the existing strict integration protection.
 
-## Operator-controlled admission (conditional delegation adopted in PR #245)
+## Operator-controlled admission
+
+The conditional delegation adopted in PR #245 and later harmonized in PR #454
+is historical authority suspended under the
+[transitional governance policy](PR_REVIEW_GOVERNANCE.md#transitional-governance).
 
 GitHub Merge Queue **does not inspect the original issue acceptance
 ledger** and does not guarantee that an actor has been explicitly authorized
@@ -77,7 +81,10 @@ operator-controlled, evidence-gated action under the applicable authorization:
 2. Report PASS / FAIL / NOT VERIFIED with inspectable evidence. Any
    applicable FAIL or mandatory NOT VERIFIED blocks admission. Mark the PR
    ready for review only if applicable acceptance is satisfied.
-3. PR #245 merged into protected `main` on 2026-11-04. A responsible operator may use **standing conditional authorization** only for an ordinary already-approved-scope PR targeting exactly `integration/vMAJOR.MINOR.PATCH` with all original applicable criteria PASS, all strict required and other applicable CI checks successful for the correct revision, confirmed head/base and no exceptional security, architecture, compatibility, dependency, review or scope risk. Record exact-SHA evidence before admission. Do not request redundant permission for qualifying work; obtain specific permission for exceptions. Recheck when head/base changes.
+3. During the transition, obtain separate explicit owner authorization for the
+   exact PR, HEAD, base, effective diff, queue admission and protected merge.
+   Record exact-SHA evidence before admission and revalidate authorization and
+   checks if HEAD or base changes. Respect the hold on unrelated feature integrations.
 
 4. The authorized operator chooses **Add to merge queue** in GitHub.
    **Never enable auto-enqueue based solely on green CI.** A GitHub

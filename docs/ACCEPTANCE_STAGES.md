@@ -95,14 +95,14 @@ reclassify an applicable criterion to avoid a merge gate.
 Every Stage-A PR still needs full scoped source/security review, its own
 original applicable criteria PASS, exact source/base/check identity,
 dependencies, required checks and no blocking risks or review threads.
-The current [PR governance](PR_REVIEW_GOVERNANCE.md) controls conditional
-`integration/vMAJOR.MINOR.PATCH` merge delegation and queue admission.
-An active native queue or green checks are not self-authorization.
-Generic issue-specific repeat-approval wording is superseded only for qualifying
-ordinary integration under the harmonized protected-main PR governance.
+The [transitional governance policy](PR_REVIEW_GOVERNANCE.md#transitional-governance)
+suspends the previous `integration/vMAJOR.MINOR.PATCH` delegation and requires
+separate explicit owner authorization for every protected transition merge
+and for any required queue admission. An active native queue or green checks
+are not self-authorization.
 Specific merge holds, scope decisions and technical security acceptance
 remain mandatory; separately commissioned human review is
-optional for every issue. This does not waive GitHub ruleset approvals. Main/release merges, unusual scope/security
+optional for every issue. This does not waive GitHub ruleset approvals. Unusual scope/security
 changes, native queue pilots/rulesets, tags, signing, staging, publication,
 production or destructive operations retain their separate authorizations.
 
