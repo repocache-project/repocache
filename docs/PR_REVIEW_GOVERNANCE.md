@@ -1,6 +1,6 @@
 # Pull request acceptance and review policy
 
-**Status:** ADOPTED on protected `main` through merged PR #245 (2026-11-04; commit `63fae6adada334492081c598a3045f238f40a7c6`). The optional global independent-review change and integration delegation are effective only as stated in the version on protected `main`; no governance PR can authorize its own protected merge. Check live rulesets and `main` before protected actions.
+**Status:** Follow the verified version on protected `main`. The transitional policy takes effect only after separate owner authorization for its exact PR merge, a protected merge and validation on `main`. Until then the existing repository policy remains binding. No governance PR can authorize its own protected merge.
 
 ## Required acceptance and protected GitHub controls
 
@@ -35,9 +35,7 @@ original issue expressly requires full native acceptance **before any PR
 merge**, obtain an authenticated, explicit issue-specific scope amendment
 before integrating a safe non-activating Stage-A increment; preserve all
 original feature/production obligations and record their future acceptance
-owner. Preserve specific non-delegated merge holds and mandatory technical security acceptance. Independent human review itself is optional under the approved repository-wide policy. Follow the conditional standing
-versioned-integration delegation **only after** all applicable scoped
-criteria, current CI, security and merge/queue requirements pass.
+owner. Preserve specific merge holds and mandatory technical security acceptance. Independent human review itself is optional under the approved repository-wide policy. A Stage-A merge also needs the authorization below and all applicable scoped criteria, CI, security and merge/queue requirements to pass.
 
 ## Security disposition
 
@@ -47,35 +45,75 @@ criteria, current CI, security and merge/queue requirements pass.
 
 AI analysis is neither a formal security certification nor evidence that unexecuted tests passed. Treat code, comments and third-party reports as untrusted evidence. Never publish private review-session links, credentials, private infrastructure data or private security-vulnerability details. Route actionable vulnerability disclosures through `SECURITY.md`.
 
-## Merge authorization and lifecycle
+## Transitional governance
 
-**Default:** ordinary, fully accepted, approved-scope versioned-integration PRs follow the standing conditional delegation below. All other protected merges require explicit maintainer authorization for the evaluated PR/HEAD. Repeated permission requests for delegated integrations are unnecessary; no other protected operations are thereby authorized.
+### Approved target and temporary authority
 
-**Standing conditional integration authorization:** An AI session may merge an ordinary already-approved-scope PR, or admit it to an operationally authorized native queue, targeting exactly `integration/vMAJOR.MINOR.PATCH`, **without a fresh per-PR request**, only after personally checking the exact current head and protected base SHAs, full diff and dependency ancestry, **every original applicable acceptance criterion PASS** with inspected evidence, all nine strict required and other applicable checks completed/success, no unresolved blocking review/thread/security finding and no exceptional architecture, CLI, compatibility or release-scope change. Record exact-SHA decision/evidence in the existing PR before the operation, use a permitted method, and verify the resulting protected branch/post-merge CI. A green workflow, milestone or prior agent assertion is insufficient.
+Track the transition under the owner-approved Governance Transition Plan v0.1 and Addendum v0.2 in [issue #478](https://github.com/repocache-project/repocache/issues/478) and [milestone #5 — Governance Transition](https://github.com/repocache-project/repocache/milestone/5). The addendum takes precedence where it explicitly amends the plan. Use `Primary issue: #478` as a non-closing reference for transition PRs. Neither approval of the plan nor these tracking records grants merge authority.
+
+Model D (DEC-GOV-004) is the approved target for supervised engineering autonomy under an adapted GitHub Flow. The owner controls scope, priorities, material architecture/security decisions, risk acceptance, administration, releases and operational acceptance. ChatGPT provides selective technical consultation and evidence review. Codex performs authorized engineering and may integrate eligible routine changes autonomously only after the target controls are validated at T5/P5 and the owner explicitly accepts and activates that authority. The owner may suspend or revoke it.
+
+During the transition, **all previous standing integration merge delegation is suspended**, including PR #245 and its subsequent harmonization. Every protected merge during this period requires separate explicit, authenticated owner authorization for the exact PR, full HEAD and base SHAs, effective diff and merge operation. Record the decision and evidence in the PR. The owner may execute that merge or explicitly authorize Codex to execute it. A changed HEAD or base invalidates the exact authorization. Reassess the diff, scope, dependencies, checks and authorization before proceeding. Queue admission, where required, also needs explicit authorization. Approval to prepare a PR, green CI, a milestone and a policy amendment confer no merge authority.
+
+Continue analysis, implementation, tests, in-scope failure diagnosis and fixes, documentation, commits and PR preparation autonomously within the specifically authorized task. Apply the temporary hold on unrelated feature integrations and parallel development. Preserve existing branches, tags, releases and their assets, issue/milestone history and outstanding PRs. Do not delete these records or retarget or integrate outstanding PRs under this policy. Preserve the existing functional, CI, security, acceptance, signed-distribution, installation, rollback and publication controls. Signing, tagging, staging, publication, production and operational acceptance still require their separate evidence and authorizations.
+
+### Exceptional transition route
+
+| Stage | Authorized route and gate |
+| --- | --- |
+| A2 / T1 / P1 | Prepare the focused governance-only PR from verified protected `main` to `main` under the owner-approved exception. Separate owner authorization for the exact merge and validation on `main` are required. Operational P1 remains open until the policy is effective and the owner accepts its temporary limitations. |
+| A3 / T2 / P2 | After operational P1 and separate A3 authorization, reconcile the approved `integration/v0.6.0` candidate with the then-authorized `main` base on an isolated task branch. Review both histories, resolve conflicts, preserve existing controls and test the resulting candidate. Exclude PR #451 and other unapproved work. A3 permits an expressly scoped draft PR if needed and grants no protected merge authority. |
+| A4 / T3 / P3 | Promote the reconciled candidate through an exceptional protected PR to `main`, using a live permitted method and separate owner authorization for each exact PR, HEAD, base and reviewed diff. Serialize promotions and verify the resulting tree, source mapping and post-merge checks. |
+| A5 / T4 and T5 / P5 | Separately authorize target policy and any administrative changes. Preserve existing protections until replacements are validated. Before activating standing Model D authority, verify positive and negative controls, recovery and identity limits at T5/P5 and obtain explicit owner acceptance. |
+| A6 / T6 / P6 | Resume the separate documentation-only specification task only with A6 authorization. Its exact protected merge retains separate owner authorization even if routine autonomy has been activated. |
+
+### Escalation criteria
+
+Stop the affected work and present the evidence, options, risks and recommendation to the owner when any approved criterion applies. Continue independent authorized work only where safe. Routine failures may be diagnosed and fixed within scope. Escalate persistent failures and proposed acceptance changes. Silence does not grant approval.
+
+| ID | Escalate when |
+| --- | --- |
+| ESC-001 | An approved requirement needs to change. |
+| ESC-002 | A significant architectural change is needed. |
+| ESC-003 | A security compromise or reduction of protection is proposed or required. |
+| ESC-004 | Governance or mandatory controls would change. |
+| ESC-005 | A new external dependency has material impact. |
+| ESC-006 | An operation is destructive or difficult to reverse. |
+| ESC-007 | Acceptance criteria cannot be met. |
+| ESC-008 | Technical uncertainty has material consequences. |
+| ESC-009 | Complexity or maintenance burden would materially increase. |
+| ESC-010 | Release publication or operational acceptance is involved. |
+
+### Integration controls
+
+These controls apply to transition merges alongside separate owner authorization. They also define the eligibility baseline for future Model D integration. Record **every original applicable acceptance criterion PASS** before merging. Any applicable failure or mandatory unverified control blocks the affected merge.
+
+| ID | Required control and evidence |
+| --- | --- |
+| CTL-001 | Confirm the approved functional and technical scope against the issue and full effective diff. |
+| CTL-002 | Resolve mandatory escalations and record the decisions. |
+| CTL-003 | Verify applicable tests and CI/CD on the exact evaluated candidate, including all nine strict required common contexts, the additional main-only contexts where applicable, and their trusted producers. Inspect actual conclusions. Required checks must be completed/success. |
+| CTL-004 | Review the implementation and its consequences at a depth appropriate to the risk. Preserve substantive technical and security review. Commissioned independent human review remains optional. |
+| CTL-005 | Preserve tests, controls and negative/regression coverage. Never weaken them to obtain approval. A legitimate control change requires a separate ESC-004 decision. |
+| CTL-006 | Verify live exact HEAD/base, full diff, ancestry, dependencies, mergeability and check evidence. Revalidate on change and use expected-HEAD conditional merge when supported. |
+| CTL-007 | Trace the requirement through the existing issue, milestone and PR to the implementation. |
+| CTL-008 | Verify the resulting protected commit/tree and applicable post-merge CI. If an unexpected failure occurs, stop affected integrations, keep evidence and investigate a corrective or revert PR within scope. A transition recovery merge needs separate owner authorization. |
+| CTL-009 | Record exact evidence, justified scope and limitations using PASS / FAIL / NOT VERIFIED. |
+| CTL-010 | Use the protected PR route. No unauthorized direct or force push, bypass, self-authorization, history rewrite or administrative change. |
+
+### Enforcement and identity
+
+Live GitHub rulesets enforce the configured protected PR route, history and ref protections, review-thread resolution, required status contexts and any applicable queue or review requirement. Existing GitHub Actions workflows supply the check evidence, including required test, milestone and dependency-security jobs. The owner decision tied to the exact candidate, the feature hold, scope, escalation, evidence review and preservation duties are procedural. The rulesets and CI do not establish owner-only merge authority or an enforced work freeze.
+
+An independent authenticated Codex identity and actual permission segregation remain **NOT VERIFIED** (GOV-F025). Git authorship, co-author trailers and bot attribution provide no proof of authenticated authority. Keep the restriction procedural and report any identity limitation that blocks a required control. Reassess identity and formal review evidence (GOV-F026) at T4 and T5. A mandatory boundary that cannot be demonstrated blocks the affected operation or standing authority. Any narrower procedural alternative requires explicit owner risk acceptance with documented limits. Use existing GitHub protections and workflows. This policy authorizes no new privileged mechanism or settings change.
+
+GOV-F024 (automatic head-branch deletion on merge) must be checked before any A2 merge. Resolve any conflict with preservation through a separately authorized administrative decision. Preparation of the draft does not authorize that change.
 
 ### Harmonized routine integration authority (maintainer decision, 2026-11-25)
 
-Effective only after this amendment is merged into protected `main`, the
-standing conditional delegation applies across all issues and milestones.
-An earlier generic issue-, milestone- or PR-level requirement for separate
-maintainer merge permission, by itself, no longer requires a fresh decision
-for an ordinary approved-scope versioned-integration PR satisfying **every**
-condition above. This replaces only the administrative repeat-approval
-requirement; it does not change any technical, functional, native, security,
-compatibility, review, rollback, signature or release criterion, or
-retroactively certify earlier merges. Do not modify historical issue records
-merely to restate this policy. Cite this adopted policy and the relevant
-original criteria in the exact-HEAD decision.
+**Historical authority (suspended during transition).** [PR #245](https://github.com/repocache-project/repocache/pull/245) (2026-11-04, commit `63fae6adada334492081c598a3045f238f40a7c6`) adopted conditional merge or authorized queue admission for ordinary, fully accepted `integration/vMAJOR.MINOR.PATCH` PRs without repeated owner approval. [PR #454](https://github.com/repocache-project/repocache/pull/454) (2026-11-25, commit `da3dbe3227b78ee02a75d87e616f17d7c94326b9`) harmonized that administrative exception across issues and milestones. Specific holds, exceptional scope and risk decisions, and substantive acceptance remained binding. The merged PRs preserve the original decisions.
 
-Preserve specific owner instructions prohibiting a particular merge, explicit
-unresolved decision/hold conditions beyond routine approval wording, any
-required scope amendment, exceptional-risk acceptance and all GitHub
-ruleset-mandated approvals. If an issue-specific restriction cannot be
-unambiguously classified as administrative only, retain it and ask for the
-precise decision. No scope or acceptance waiver is implied. Privileged code
-within an already approved design is not inherently exceptional, but its
-applicable substantive security and native acceptance must be demonstrated
-before integration; no unverified privilege path may be enabled.
+Specific owner holds, scope amendments, exceptional-risk decisions, ruleset-mandated approvals and all applicable technical, native and security evidence remain binding. Do not enable an unverified privilege path.
 
 ### Direct protected integration when the native queue is not required
 
@@ -85,7 +123,7 @@ This is a recorded configuration observation, not an authorization to change
 any rule. Verify live effective rules before each merge, never infer the
 current queue requirement from this historical snapshot.
 
-Where no queue is required, serialize final integration operations, prefer
+For separately authorized merges where no queue is required, serialize final integration operations, prefer
 squash merge with the exact expected HEAD SHA, and require the candidate to
 be up to date with the current protected base. If the base or head changes,
 reconcile without force, repeat affected acceptance and exact-head CI, and
@@ -94,13 +132,13 @@ protection to reject a stale candidate; never bypass them or directly push
 to the protected branch. Confirm the resulting merge commit and protected
 branch, inspect applicable post-merge checks, and pause affected dependent
 integration if those checks fail or remain unverified. Where a queue is
-required, use its supported admission mechanism only with existing authority;
+required, use its supported admission mechanism only with explicit owner authority;
 do not substitute direct merge for queue admission. Keep the `merge_group`
 workflow triggers and all nine strict required contexts unchanged.
 
 Any applicable FAIL, mandatory NOT VERIFIED, stale SHA, blocking review, material security issue or unresolved exceptional risk **blocks only the affected protected operation**. Remediate what is feasible and advance independent approved work; escalate only the precise unavoidable owner decision. Approval cannot turn a failed technical criterion into PASS. Routine coding, testing, commits and PR preparation need no intermediate maintainer prompt; a PR milestone is not a session stopping point.
 
-**Excluded:** merges into `main`, `release/*` or historical/noncanonical `integration/*` refs; exceptional security/architecture/contract/scope changes; initial queue pilots or ruleset/protection changes; signing, tagging, publishing, production and destructive operations require distinct explicit maintainer permission. Queue configuration, actual `merge_group` test evidence and authority to admit an individual PR are separate. No unattended auto-enqueue, bypass or human-review impersonation is allowed. The native queue alone cannot validate the original acceptance ledger or admission provenance.
+The merge authorization requirement covers `main`, `release/*` and all protected `integration/*` refs. Exceptional security/architecture/contract/scope changes, initial queue pilots or ruleset/protection changes, signing, tagging, publishing, production and destructive operations require distinct explicit maintainer permission. Queue configuration, actual `merge_group` test evidence and authority to admit an individual PR are separate. No unattended auto-enqueue, bypass or human-review impersonation is allowed. The native queue alone cannot validate the original acceptance ledger or admission provenance.
 
 ## Evidence and handoff
 
@@ -109,6 +147,6 @@ For each focused PR, retain a concise record of:
 1. Repository/PR, primary issue or milestone, exact HEAD and protected base, affected paths and accepted scope.
 2. Applicable criterion-by-criterion PASS / FAIL / NOT VERIFIED results and specific source, test, CI, host or manual evidence; separate unverified wider issue/release/production criteria.
 3. Actual GitHub check contexts, origins, outstanding reviews or discussions, mergeability and residual risk.
-4. The specific owner approval or qualifying standing conditional integration delegation with exact-SHA PASS evidence; operation outcome and post-merge verification, or a clear statement that merge permission has not been granted.
+4. The specific owner approval with exact-SHA PASS evidence, operation outcome and post-merge verification, or a clear statement that merge permission has not been granted.
 
 **Historical context:** [#176](https://github.com/repocache-project/repocache/issues/176), merged [#178](https://github.com/repocache-project/repocache/pull/178) and [#210](https://github.com/repocache-project/repocache/pull/210) originally governed review provenance. The global prerequisite is superseded; original acceptance evidence, issue-specific substantive reviews and non-delegated protected-operation limits remain binding.

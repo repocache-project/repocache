@@ -10,11 +10,11 @@ REPOCACHE uses generative AI extensively in code, documentation and review propo
 
 ## Review and security
 
-The [PR acceptance and review policy](docs/PR_REVIEW_GOVERNANCE.md) defines the safety, CI, review and authorization gates. Commissioned independent human review is optional across issues after PR #428; issue-specific substantive security acceptance and GitHub ruleset-mandated approvals remain binding. PR #245 adopted conditional exact-SHA merge permission for qualifying ordinary `integration/vMAJOR.MINOR.PATCH` PRs; the harmonized policy removes generic repeated issue-specific approval requirements for those PRs only. Specific owner holds, substantive criteria and non-delegated operations remain binding. AI technical assessments are not formal human GitHub approvals. Approved work proceeds through implementation, tests, fixes and PR preparation without redundant intermediate authorizations.
+The [PR acceptance and review policy](docs/PR_REVIEW_GOVERNANCE.md) defines the safety, CI, review and authorization gates. Commissioned independent human review is optional across issues after PR #428; issue-specific substantive security acceptance and GitHub ruleset-mandated approvals remain binding. During the [transition](docs/PR_REVIEW_GOVERNANCE.md#transitional-governance), the previous conditional delegation from PR #245 and its harmonization for `integration/vMAJOR.MINOR.PATCH` is suspended. Respect the hold on unrelated feature integrations and specific owner decisions. AI technical assessments are not formal human GitHub approvals. Approved work proceeds through implementation, tests, fixes and PR preparation without redundant intermediate authorizations.
 
 - Only Debian 13 and AlmaLinux 10 are currently targeted. Do not assert untested compatibility.
 - Preserve APT/DNF failover, rollback, non-interactive CLI output and configuration safety.
 - Never add private credentials, internal domain names, operational logs or deployment identifiers.
 - For code changes, add appropriate regression, privilege-boundary and failure-path tests.
-- Use a feature branch and a PR. **No merge without every original applicable criterion PASS, inspected required CI and either adopted conditional integration delegation or specific maintainer approval.**
+- Use a focused task branch and a PR. **Every protected transition merge requires every original applicable criterion PASS, inspected required CI and separate explicit owner authorization for the exact PR, HEAD, base and effective diff.**
 - Report vulnerabilities privately via [SECURITY.md](SECURITY.md), never through a public issue.

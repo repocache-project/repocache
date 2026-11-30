@@ -12,6 +12,11 @@ documentation PRs are accepted and merged on the protected source branch.
 A draft/unmerged policy is not an effective rule. The current default-branch
 workflows and effective GitHub rulesets are the operational authority.
 
+During the governance transition, the
+[transitional policy](PR_REVIEW_GOVERNANCE.md#transitional-governance)
+controls the hold on unrelated feature integrations and the exceptional
+governance and reconciliation PR route to `main`. The lifecycle below
+governs ordinary releases.
 
 ## Adopted routing and session continuity (verified 2026-11-09)
 
