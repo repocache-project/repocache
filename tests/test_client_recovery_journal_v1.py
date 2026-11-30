@@ -20,6 +20,10 @@ from scripts.smoke_client_recoverable_pair import build, IDENT
 def test_exact_recovery_record_and_foreign_inode(tmp_path, manager):
     root = tmp_path / "fixture"
     root.mkdir(mode=0o700)
+    # Reserve the foreign inode before the transaction can allocate or free
+    # any journaled inode. Filesystems may reuse an unlinked inode immediately.
+    foreign = root / "foreign"
+    foreign.touch(mode=0o600, exist_ok=False)
     source, mirror, _, state = build(root, manager)
     approval = state / ("candidate-" + IDENT + ".json")
     record = json.loads(approval.read_text())
@@ -61,7 +65,6 @@ def test_exact_recovery_record_and_foreign_inode(tmp_path, manager):
     assert snapshot() == before
     pending.unlink()
     target = mirror if manager == "apt" else source
-    foreign = target.with_suffix(".foreign")
     foreign.write_bytes(target.read_bytes())
     foreign.chmod(0o644)
     os.replace(foreign, target)
