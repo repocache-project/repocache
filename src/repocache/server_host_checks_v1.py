@@ -81,11 +81,18 @@ def _read_fixed(path: str, limit: int) -> bytes:
 
 
 def _executable_at(path: str) -> bool | None:
+    """Observe a fixed executable leaf without following an untrusted link.
+
+    A symlink is NOT VERIFIED, not evidence of a distro-owned native binary.
+    Package provenance remains a separate #27 security gate.
+    """
     try:
-        info = os.stat(path)
+        info = os.lstat(path)
     except FileNotFoundError:
         return False
     except OSError:
+        return None
+    if stat.S_ISLNK(info.st_mode):
         return None
     return stat.S_ISREG(info.st_mode) and bool(info.st_mode & 0o111)
 
@@ -102,11 +109,12 @@ def _package_binary_check(system: str) -> PreflightCheck:
                   "REQUIRED_NATIVE_EXECUTABLES_OBSERVED_ONLY")
 
 
-def _safe_existing_ancestor(path: str) -> tuple[str | None, str]:
+def _safe_existing_ancestor(path: str, *, require_root_leaf: bool = False) -> tuple[str | None, str]:
     """Reject symlink or unsafe world-writable components; never create paths.
 
     Returns the closest existing directory and a static classification.
-    Ownership cannot be inferred even for an otherwise safe path.
+    Every ancestor must be root-owned. The storage leaf can be a service-owned
+    directory, but its managed ownership cannot be inferred from this check.
     """
     # A TLS file directly below / has / as its legitimate parent. Inspect
     # root metadata below instead of treating this canonical path as unsafe.
@@ -124,6 +132,8 @@ def _safe_existing_ancestor(path: str) -> tuple[str | None, str]:
         return None, "UNSAFE_STORAGE_PATH"
     if root_info.st_mode & (stat.S_IWOTH | stat.S_IWGRP):
         return None, "UNSAFE_WRITABLE_PATH"
+    if root_info.st_uid != 0:
+        return None, "UNSAFE_PATH_OWNER"
     for part in parts:
         current = os.path.join(current, part)
         try:
@@ -138,29 +148,43 @@ def _safe_existing_ancestor(path: str) -> tuple[str | None, str]:
         if info.st_mode & (stat.S_IWOTH | stat.S_IWGRP):
             # Group trust is not authenticated in this observation layer.
             return None, "UNSAFE_WRITABLE_PATH"
+        if (current != path or require_root_leaf) and info.st_uid != 0:
+            return None, "UNSAFE_PATH_OWNER"
         last_directory = current
     return last_directory, "EXISTING_PATH_OWNERSHIP_UNVERIFIED"
 
 
 def _storage_checks(spec: HostInspectionSpec) -> tuple[PreflightCheck, PreflightCheck]:
     roots = (spec.state_root, spec.cache_root, spec.log_root)
-    observations = [_safe_existing_ancestor(path) for path in roots]
+    observations = [_safe_existing_ancestor(path, require_root_leaf=(index == 0))
+                    for index, path in enumerate(roots)]
     if any(code.startswith("UNSAFE_") for _, code in observations):
         path_check = _check("storage_path_safety", PreflightStatus.FAIL,
                             "STORAGE_PATH_UNSAFE_OR_CONFLICTING")
-    elif any(directory is None for directory, _ in observations):
-        path_check = _check("storage_path_safety", PreflightStatus.NOT_VERIFIED,
-                            "STORAGE_PATH_ACCESS_UNVERIFIED")
     else:
         path_check = _check("storage_path_safety", PreflightStatus.NOT_VERIFIED,
-                            "STORAGE_OWNERSHIP_MANIFEST_UNVERIFIED")
+                            "STORAGE_PATH_ACCESS_UNVERIFIED"
+                            if any(directory is None for directory, _ in observations)
+                            else "STORAGE_OWNERSHIP_MANIFEST_UNVERIFIED")
+        # The protected state leaf is private and root-owned; cache/log leaves
+        # may belong to the native service. Never infer adoption from metadata.
+        if observations[0] == (spec.state_root, "EXISTING_PATH_OWNERSHIP_UNVERIFIED"):
+            try:
+                state = os.lstat(spec.state_root)
+                if (not stat.S_ISDIR(state.st_mode) or state.st_uid != 0
+                        or stat.S_IMODE(state.st_mode) != 0o700):
+                    path_check = _check("storage_path_safety", PreflightStatus.FAIL,
+                                        "PROTECTED_STATE_DIRECTORY_UNSAFE")
+            except OSError:
+                path_check = _check("storage_path_safety", PreflightStatus.NOT_VERIFIED,
+                                    "STORAGE_PATH_ACCESS_UNVERIFIED")
     if any(directory is None for directory, _ in observations):
         return path_check, _check("storage_free_space", PreflightStatus.NOT_VERIFIED,
                                   "STORAGE_CAPACITY_UNVERIFIED")
     try:
         stats = [os.statvfs(directory) for directory, _ in observations]
         if any(item.f_bavail < 0 or item.f_frsize <= 0
-               or item.f_favail < 0 for item in stats):
+               or item.f_favail < 0 or item.f_flag < 0 for item in stats):
             raise ValueError("invalid filesystem capacity observation")
         free = [item.f_bavail * item.f_frsize for item in stats]
         inodes = [item.f_favail for item in stats]
@@ -170,7 +194,10 @@ def _storage_checks(spec: HostInspectionSpec) -> tuple[PreflightCheck, Preflight
     # A cache critical threshold is part of the validated deployment document.
     # State/log byte and filesystem inode floors are diagnostic heuristics:
     # low headroom cannot prove exhaustion or an approved capacity policy.
-    if free[1] < spec.critical_free_bytes:
+    if any(item.f_flag & os.ST_RDONLY for item in stats):
+        disk = _check("storage_free_space", PreflightStatus.FAIL,
+                      "STORAGE_FILESYSTEM_READ_ONLY")
+    elif free[1] < spec.critical_free_bytes:
         disk = _check("storage_free_space", PreflightStatus.FAIL,
                       "STORAGE_SPACE_BELOW_CRITICAL_THRESHOLD")
     elif free[0] == 0 or free[2] == 0:
@@ -224,11 +251,16 @@ def _parse_tcp_listeners(raw: bytes, *, ipv6: bool = False) -> set[int]:
     ports: set[int] = set()
     for line in lines[1:]:
         columns = line.split()
-        if len(columns) < 10 or len(columns[1].split(":")) != 2:
+        if (len(columns) < 10 or len(columns[1].split(":")) != 2
+                or len(columns[2].split(":")) != 2):
             raise ValueError("invalid proc net row")
         endpoint, port_hex = columns[1].split(":", 1)
-        if (len(endpoint) not in (8, 32) or not port_hex or len(port_hex) != 4
-                or any(c not in "0123456789abcdefABCDEF" for c in endpoint + port_hex)
+        remote_endpoint, remote_port_hex = columns[2].split(":", 1)
+        width = 32 if ipv6 else 8
+        if (len(endpoint) != width or len(remote_endpoint) != width
+                or len(port_hex) != 4 or len(remote_port_hex) != 4
+                or any(c not in "0123456789abcdefABCDEF"
+                       for c in endpoint + port_hex + remote_endpoint + remote_port_hex)
                 or len(columns[3]) != 2
                 or any(c not in "0123456789abcdefABCDEF" for c in columns[3])):
             raise ValueError("invalid proc net address or TCP state")
@@ -278,7 +310,7 @@ def _nginx_checks(spec: HostInspectionSpec) -> tuple[PreflightCheck, ...]:
                         "NGINX_EXECUTABLE_OBSERVED_ONLY")
     # A missing leaf is insufficient when its parent is symlinked or writable
     # by unrelated users. Inspect every existing parent without following links.
-    parent, safety = _safe_existing_ancestor(os.path.dirname(spec.generated_include))
+    parent, safety = _safe_existing_ancestor(os.path.dirname(spec.generated_include), require_root_leaf=True)
     if parent is None or safety.startswith("UNSAFE_"):
         include = _check("nginx_managed_include_collision", PreflightStatus.FAIL
                          if safety.startswith("UNSAFE_") else PreflightStatus.NOT_VERIFIED,
@@ -359,7 +391,7 @@ def _tls_reference_check(spec: HostInspectionSpec) -> PreflightCheck:
         (spec.tls_certificate_file, False),
         (spec.tls_private_key_file, True),
     ):
-        directory, marker = _safe_existing_ancestor(os.path.dirname(path))
+        directory, marker = _safe_existing_ancestor(os.path.dirname(path), require_root_leaf=True)
         if marker.startswith("UNSAFE_"):
             failure = failure or "TLS_REFERENCE_PARENT_UNSAFE"
             continue
@@ -378,6 +410,8 @@ def _tls_reference_check(spec: HostInspectionSpec) -> PreflightCheck:
             uncertain = uncertain or "TLS_REFERENCE_SYMLINK_UNVERIFIED"
         elif not stat.S_ISREG(info.st_mode):
             failure = failure or "TLS_REFERENCE_NONREGULAR"
+        elif info.st_uid != 0 or info.st_nlink != 1:
+            failure = failure or "TLS_REFERENCE_OWNER_OR_LINK_UNSAFE"
         elif info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
             failure = failure or "TLS_REFERENCE_WRITABLE_BY_OTHERS"
         elif is_key and info.st_mode & stat.S_IROTH:
@@ -407,11 +441,15 @@ def assess_deployment_host(
 ) -> NativePreflightReport:
     """Pure assembly. Unknown/unsupported OS can never inherit probe PASS."""
     baseline = assess_native_host(facts, intent=intent)
-    os_supported = any(
-        c.name == "supported_os_and_python" and c.status is PreflightStatus.PASS
+    # Invalid OS/Python or machine identity is terminal. Never mix a failing
+    # identity with otherwise positive host probes, even when injected by a
+    # caller of this pure assembly API.
+    identity_failed = any(
+        c.name in ("supported_os_and_python", "architecture_identity", "architecture_supported", "native_python_identity")
+        and c.status is PreflightStatus.FAIL
         for c in baseline.checks
     )
-    if not os_supported:
+    if identity_failed:
         return baseline
     if (type(probes) is not HostProbeResults or type(probes.checks) is not tuple
             or len(probes.checks) != len(_PROBE_CODES)
@@ -444,8 +482,10 @@ def inspect_deployment_host(
     valid = validate_install_document(document, for_apply=False)
     facts = capture_native_host_facts()
     baseline = assess_native_host(facts, intent=intent)
-    if any(c.name == "supported_os_and_python" and c.status is PreflightStatus.FAIL
-           for c in baseline.checks):
+    # Do not inspect local files, sockets or services after an invalid
+    # OS/Python or architecture identity. The report stays non-authorizing.
+    if any(c.name in ("supported_os_and_python", "architecture_identity", "architecture_supported", "native_python_identity")
+           and c.status is PreflightStatus.FAIL for c in baseline.checks):
         return baseline
     from repocache.server_install_v1 import validate_os_identity
     system = validate_os_identity(facts.os_release, facts.python_version)

@@ -67,10 +67,10 @@ def verify_monitor(content: str, pins: dict[str, tuple[str, str]]) -> None:
     require(observed == pins, "Manifest/source-locked hashes differ")
 
 
-REPOSITORY = "teixemf/repocache"
+REPOSITORY = "repocache-project/repocache"
 DETECTOR = "repocache-verified-wheel-metadata"
 DETECTOR_VERSION = "0.1.0"
-DETECTOR_URL = "https://github.com/teixemf/repocache"
+DETECTOR_URL = "https://github.com/repocache-project/repocache"
 PURL_RE = re.compile(r"pkg:pypi/([a-z0-9-]+)@([0-9]+(?:\.[0-9]+){2})\Z")
 SCANNED_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{6})?Z\Z")
 

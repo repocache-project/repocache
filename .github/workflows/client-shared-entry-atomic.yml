@@ -2,35 +2,24 @@ name: Client Shared Source Atomic Sandbox
 
 on:
   pull_request:
-    # Optional component smoke tests; the protected nine required checks stay unfiltered.
-    paths:
-      - '.github/workflows/client-*.yml'
-      - '.github/workflows/tests.yml'
-      - '.github/workflows/offline-wheelhouse.yml'
-      - '.github/workflows/upgrade-distros.yml'
-      - 'client/**'
-      - 'src/repocache/cli.py'
-      - 'src/repocache/core.py'
-      - 'src/repocache/catalog.py'
-      - 'src/repocache/upgrade.py'
-      - 'src/repocache/updater.py'
-      - 'src/repocache/submission*.py'
-      - 'scripts/*client*'
-      - 'scripts/smoke_upgrade_distros.sh'
-      - 'scripts/smoke_release_bundle.sh'
-      - 'scripts/build_release.py'
-      - 'tests/test_client*'
-      - 'tests/test_cli*'
-      - 'tests/conftest.py'
-      - 'pyproject.toml'
-      - 'deps/**'
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  # Disposable development PRs only; keep retries and manual acceptance isolated.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('isolated-{0}-{1}-{2}', github.event_name, github.sha, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
 jobs:
+  impact:
+    uses: ./.github/workflows/supplemental-test-impact.yml
+
   shared-entry-atomic:
+    needs: impact
+    if: ${{ needs.impact.outputs.client != 'false' }}
     name: Multi-entry APT DNF atomic rollback (${{ matrix.image }})
     runs-on: ubuntu-latest
     timeout-minutes: 30

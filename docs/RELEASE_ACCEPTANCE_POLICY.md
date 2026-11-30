@@ -38,9 +38,10 @@ version-specific signed trust/baseline policy (issue #76).
 ## Stage A: release candidate (prepublication, mandatory for v0.5.0 onward)
 
 1. Freeze the reviewed commit, compatibility policy and dependencies.
-   For v0.6.0 require a clean installation and reject unsupported existing state.
-   Later versions require an explicitly approved compatibility matrix and true
-   upgrade tests for supported prior versions.
+   For the clean-first v0.6.0, require no accepted prior version; any
+   v0.4.0 or other unsupported existing state must be refused safely.
+   Later release versions require their own explicitly approved compatibility
+   matrix and true upgrade tests before publication.
 2. Produce reproducible candidate source archive and offline wheelhouse.
    Authenticate the exact FINAL candidate with the genuine offline publisher
    signature and an independently provisioned trust anchor, not a disposable
@@ -91,19 +92,22 @@ be exercised before the original public publication.
 
 ## Automation and trust boundary
 
-- .github/workflows/public-release-acceptance.yml: historical v0.4.0 signed
-  asset readback by explicit dispatch. The old executable's API redirect
-  failure is not PASS. The approved v0.6.0 clean-install candidate matrix
-  replaces the obsolete prior-runtime smoke; final v0.6.0 publisher and
-  postpublication acceptance remain mandatory.
+- .github/workflows/public-release-acceptance.yml: manually dispatched
+  historical v0.4.0 **signed asset readback only**, not current legacy runtime
+  installation smoke or a v0.6.0 release gate. The obsolete v0.4.0 executable
+  rejects the transferred old GitHub API redirect. A separately approved
+  genuine v0.6.0 postpublication public/CLI smoke is mandatory.
 - scripts/public_release_targets.json: pinned independent reviewed asset ID,
   hash, commit and publisher fingerprint. Future versions must be separately
   approved via PR and explicitly selectable from the workflow inputs.
 - scripts/public_release_acceptance.py: anonymous HTTPS API and CDN reads;
   check immutable release, exact tag/run, all local hashes and detached
   signatures before extraction or any publisher-supplied code execution.
-- scripts/ci_public_release_native.py: historical v0.4.0 native acceptance
-  harness retained for provenance; not a v0.6.0 release prerequisite.
+- scripts/ci_public_release_native.py: **historical** v0.4.0 release
+  acceptance tool retained for archival reproducibility; do not run it as
+  a v0.6.0 candidate gate. Active owner-signed v0.6.0 native acceptance
+  belongs to scripts/ci_signed_candidate_native.py and the protected
+  signed-candidate workflow.
 - tests/test_public_release_acceptance.py: mock-only parser and refusal tests;
   these NEVER count as successful native/real-network acceptance.
 

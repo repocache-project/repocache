@@ -224,7 +224,7 @@ def graph_snapshot(
                     "id": sha},
             "detector": {"name": "repocache-verified-wheel-metadata",
                          "version": "0.1.0",
-                         "url": "https://github.com/teixemf/repocache"},
+                         "url": "https://github.com/repocache-project/repocache"},
             "scanned": timestamp, "manifests": manifests}
 
 

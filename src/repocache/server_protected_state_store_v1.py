@@ -267,10 +267,82 @@ def _recheck_after_mutation(
         _fail("PROTECTED_DIRECTORY_CHANGED")
 
 
+def _recheck_after_native_package_effects(
+    chain: list[tuple[int, str, int, tuple[int, ...]]],
+    owner_uid: int,
+) -> None:
+    """Permit only normal shared-parent metadata churn during APT/DNF.
+
+    A native package transaction can create /var/lib/nginx, modify /var/cache
+    or rotate /var/log while holding the REPOCACHE state lock. That can change
+    st_nlink, mtime and ctime of /var and /var/lib without changing the
+    identity or security of the pinned REPOCACHE state directory. Continue
+    requiring exact dev/inode/type/mode/UID/GID on those shared parents,
+    byte-for-byte stable /var/lib/repocache, and structural identity of the
+    state leaf whose own timestamps change for the durable journal.
+    """
+    if (len(chain) != len(_STATE_SEGMENTS)
+            or tuple(entry[1] for entry in chain) != _STATE_SEGMENTS):
+        _fail("PROTECTED_DIRECTORY_CHAIN_INVALID")
+    for index, (parent, name, child, original) in enumerate(chain):
+        try:
+            named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            opened = _safe_directory(child, owner_uid)
+            seen = _identity(named)
+            pinned = _identity(opened)
+            # Shared native-package parents: /var, /var/lib. APT/DNF can add
+            # children to these directories while retaining their identity.
+            if index < 2:
+                unchanged = seen[:5] == original[:5] and pinned[:5] == original[:5]
+            # The REPOCACHE subtree is never owned by native NGINX packages.
+            elif index == 2:
+                unchanged = seen == original and pinned == original
+            # The protected state leaf legitimately records a new marker.
+            else:
+                unchanged = seen[:6] == original[:6] and pinned[:6] == original[:6]
+            if not unchanged or opened.st_dev != os.fstat(parent).st_dev:
+                _fail("PROTECTED_DIRECTORY_CHANGED")
+        except ProtectedStateStoreError:
+            raise
+        except (OSError, ValueError, TypeError):
+            _fail("PROTECTED_DIRECTORY_CHANGED")
+
+
+# The private proposed v2 fixture store reuses this state lock. V1 must
+# reciprocally refuse *any* proposed v2 file before reading or modifying
+# v1 state, including incomplete/stale files and dangling symlinks.
+# This is a migration safety interlock, NOT authorization to migrate.
+_V2_NAMES = (
+    "state-v2.json", ".state-v2.pending", ".state-v2.pending-tmp",
+    ".state-v2.stage", ".state-v2.rollback",
+    ".state-v2-multi.pending", ".state-v2-multi.pending-tmp",
+    ".state-v2-multi.stage", ".fixture-managed-nginx.conf",
+    ".fixture-derived-catalog.json", ".fixture-active-manifest.json",
+    ".state-v2-owned-nginx.pending", ".state-v2-owned-nginx.pending-tmp",
+    ".state-v2-owned-nginx.manifest", ".state-v2-owned-nginx.state-stage",
+    ".state-v2-owned-nginx.manifest-stage",
+)
+
+
+def _refuse_proposed_v2_coexistence(directory: int) -> None:
+    for name in _V2_NAMES:
+        try:
+            os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            _fail("PROTECTED_V2_COHABITATION_UNVERIFIED")
+        _fail("PROTECTED_V2_COHABITATION_REFUSED")
+
+
 @contextmanager
-def _locked(root_fd: int, owner_uid: int) -> Iterator[int]:
-    """Fixture-only pinned path. Lock inode must be preprovisioned, never created here."""
-    if type(root_fd) is not int or root_fd < 0 or type(owner_uid) is not int:
+def _locked(
+    root_fd: int, owner_uid: int, *,
+    allow_native_package_parent_changes: bool = False,
+) -> Iterator[int]:
+    """Pinned lock; the normal strict state-only contract remains the default."""
+    if (type(root_fd) is not int or root_fd < 0 or type(owner_uid) is not int
+            or type(allow_native_package_parent_changes) is not bool):
         _fail("PROTECTED_ROOT_INVALID")
     with ExitStack() as stack:
         try:
@@ -294,7 +366,10 @@ def _locked(root_fd: int, owner_uid: int) -> Iterator[int]:
             _fail("PROTECTED_LOCK_UNAVAILABLE")
         try:
             yield state_fd
-            _recheck_after_mutation(chain, owner_uid)
+            if allow_native_package_parent_changes:
+                _recheck_after_native_package_effects(chain, owner_uid)
+            else:
+                _recheck_after_mutation(chain, owner_uid)
             if _identity(named) != _identity(os.stat(LOCK_NAME, dir_fd=state_fd,
                                                       follow_symlinks=False)):
                 _fail("PROTECTED_LOCK_CHANGED")
@@ -303,6 +378,7 @@ def _locked(root_fd: int, owner_uid: int) -> Iterator[int]:
 
 
 def _read_state(directory: int, uid: int) -> tuple[dict[str, Any] | None, bytes | None]:
+    _refuse_proposed_v2_coexistence(directory)
     raw = _read_file(directory, STATE_NAME, uid, MAX_STATE_BYTES)
     if raw is None:
         return None, None
@@ -433,6 +509,7 @@ def _recover_locked(directory: int, uid: int) -> str:
 def _recover_under_root(root_fd: int, *, owner_uid: int) -> dict[str, Any]:
     """Private, non-activating recovery; refuse unexpected filesystem drift."""
     with _locked(root_fd, owner_uid) as directory:
+        _refuse_proposed_v2_coexistence(directory)
         status = _recover_locked(directory, owner_uid)
         state, _ = _read_state(directory, owner_uid)
         return {"status": status, "state_generation": 0 if state is None
@@ -457,6 +534,7 @@ def _commit_under_root(root_fd: int, candidate: dict[str, Any], *,
     candidate = _json(raw, limit=MAX_STATE_BYTES)
     validate_protected_state(candidate)
     with _locked(root_fd, owner_uid) as directory:
+        _refuse_proposed_v2_coexistence(directory)
         if _read_journal(directory, owner_uid) is not None:
             _fail("PROTECTED_RECOVERY_REQUIRED")
         if (_read_file(directory, STAGE_NAME, owner_uid, MAX_STATE_BYTES) is not None

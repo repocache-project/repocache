@@ -1,7 +1,7 @@
 """Deterministic, non-activating NGINX pin *fragments* for issue #28.
 
-The upstream block belongs in the managed http{} context and the two
-location blocks belong in its dedicated server{} context. These fragments
+The upstream blocks and candidate cache-zone declarations belong in the
+managed http{} context; the locations belong in its dedicated server{}. These fragments
 are NOT a complete server configuration and MUST NOT be installed or
 advertised until the protected transaction, native capability and
 ownership gates have passed. No hostname-based runtime resolution.
@@ -29,12 +29,18 @@ def render_pinned_upstream_fragments(
     repository_id: str,
     candidate_pins_by_host: dict[str, list[str]],
     ca_bundle_path: str,
+    native_min_free_supported: bool = False,
+    cache_bypass_for_recovery: bool = False,
 ) -> dict[str, Any]:
     """Build minimal stock-NGINX HTTP/server fragments without I/O.
 
     Caller supplied IPs and repository state are NOT authenticated. Rendering
     is not proof of trustworthy DNS answers, safe activation or real traffic.
     """
+    if type(native_min_free_supported) is not bool:
+        raise PinnedNginxError("native min_free capability: invalid")
+    if type(cache_bypass_for_recovery) is not bool:
+        raise PinnedNginxError("cache bypass recovery: invalid")
     if (type(repository_id) is not str or len(repository_id) > 48
             or ID.fullmatch(repository_id) is None):
         raise PinnedNginxError("repository_id: invalid")
@@ -47,6 +53,13 @@ def render_pinned_upstream_fragments(
         # whitespace still permit configuration injection if not rejected.
         if re.fullmatch(r"/[A-Za-z0-9_./+-]+", ca_bundle_path, re.ASCII) is None:
             raise PinnedNginxError("CA reference: unsafe syntax")
+        # install-v1 accepts canonical filesystem paths that may still contain
+        # NGINX directive delimiters, variables or whitespace. cache_root is
+        # inserted unquoted into proxy_cache_path, so check the exact token
+        # syntax independently before rendering any candidate bytes.
+        cache_root = doc["deployment"]["paths"]["cache_root"]
+        if re.fullmatch(r"/[A-Za-z0-9_./+-]+", cache_root, re.ASCII) is None:
+            raise PinnedNginxError("cache root: unsafe NGINX token")
         inspect_upstream_address_snapshot(
             doc, repository_id=repository_id,
             answers_by_host=candidate_pins_by_host,
@@ -83,7 +96,34 @@ def render_pinned_upstream_fragments(
     host_header = hostname if port == 443 else f"{hostname}:{port}"
     reject_name = f"@repocache_redirect_denied_{repository_id.replace('-', '_')}"
     # No variables, interpolation or URL-supplied NGINX syntax are accepted.
-    upstream = [f"upstream {group} {{"]
+    # Strictly validated requested per-repository policy. This is NOT
+    # proof of filesystem ownership, NGINX runtime support or activation.
+    global_cache = doc["deployment"]["cache_policy"]["global"]
+    overrides = repo.get("cache_overrides", {})
+    inactive_seconds = overrides.get(
+        "inactive_seconds", global_cache["inactive_seconds"]
+    )
+    max_size_bytes = overrides.get(
+        "max_size_bytes", global_cache["max_size_bytes"]
+    )
+    cache_directory = (
+        doc["deployment"]["paths"]["cache_root"] + "/" + repository_id
+    )
+    cache_zone = "repocache_cache_" + repository_id.replace("-", "_")
+    # Native 'min_free' is emitted ONLY on an explicitly selected candidate
+    # for a binary that the caller separately probes with nginx -t.
+    # This bool is caller data, not proof of OS/runtime capability or any
+    # authorization to activate the candidate.
+    min_free = (
+        f" min_free={doc['deployment']['cache_policy']['disk_pressure']['critical_free_bytes']}"
+        if native_min_free_supported else ""
+    )
+    upstream = [
+        f"proxy_cache_path {cache_directory} levels=1:2 "
+        f"keys_zone={cache_zone}:1m inactive={inactive_seconds}s "
+        f"max_size={max_size_bytes}{min_free} use_temp_path=off;",
+        f"upstream {group} {{",
+    ]
     for ip in addresses:
         numeric = f"[{ip}]" if ip.version == 6 else str(ip)
         upstream.append(f"    server {numeric}:{port};")
@@ -92,6 +132,14 @@ def render_pinned_upstream_fragments(
     location = [
         f"location ^~ {route} {{",
         "    limit_except GET HEAD { deny all; }",
+        f"    proxy_cache {'off' if cache_bypass_for_recovery else cache_zone};",
+        "    proxy_cache_methods GET HEAD;",
+        "    proxy_cache_lock on;",
+        "    proxy_buffering on;",
+        "    proxy_cache_valid 200 60s;",
+        '    proxy_cache_key "$scheme|$proxy_host|$request_uri";',
+        "    proxy_cache_bypass $http_authorization $http_cookie;",
+        "    proxy_no_cache $http_authorization $http_cookie;",
         f"    proxy_pass https://{group}{upstream_url.path};",
         f"    proxy_set_header Host {host_header};",
         f"    proxy_ssl_name {hostname};",
@@ -124,6 +172,9 @@ def render_pinned_upstream_fragments(
         "http_upstream_fragment": "\n".join(upstream) + "\n",
         "server_location_fragment": "\n".join(location) + "\n",
         "pin_count": len(addresses),
+        "native_min_free_candidate_emitted": native_min_free_supported,
+        "cache_bypass_recovery_candidate_emitted": cache_bypass_for_recovery,
+        "native_min_free_supported_verified": False,
         "requires_nginx_t_and_activation": True,
         "trusted_state_provenance_verified": False,
         "runtime_destination_enforcement_verified": False,

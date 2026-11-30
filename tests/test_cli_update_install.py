@@ -60,6 +60,23 @@ def test_malformed_version_refused_before_updater_invocation(
     assert not result.stderr
 
 
+@pytest.mark.parametrize("argv", [
+    ["--json", "update", "install"],
+    ["update", "install", "--json"],
+])
+def test_missing_version_emits_versioned_json_without_backend(monkeypatch, argv):
+    monkeypatch.setattr(updater, "apply", lambda **kw:
+                        pytest.fail("Missing version reached authenticated update"))
+    result = CliRunner().invoke(cli.app, argv)
+    assert result.exit_code == 2, result.output
+    response = json.loads(result.stdout)
+    assert response["schema_version"] == 1
+    assert response["ok"] is False
+    assert response["error"]["code"] == "INVALID_ARGUMENT"
+    assert response["error"]["message"]
+    assert not result.stderr
+
+
 def test_missing_positional_version_never_calls_backend(monkeypatch):
     monkeypatch.setattr(updater, "apply", lambda **kw:
                         pytest.fail("Required version missing but updater called"))
@@ -407,7 +424,7 @@ def test_signed_schema_two_profile_is_refused_by_exact_cli_before_install(
     now = int(time.time())
     metadata = {
         "schema": 2, "key_id": "ci-ephemeral",
-        "repository": "teixemf/repocache", "channel": "stable",
+        "repository": "repocache-project/repocache", "channel": "stable",
         "version": version, "commit": "a" * 40,
         "archive": name, "archive_sha256": hashlib.sha256(payload).hexdigest(),
         "policy_sha256": "b" * 64,
