@@ -31,7 +31,7 @@ concurrency:
 jobs:
   resolve:
     name: Read-only reviewed wheel graph (${{ matrix.target }})
-    if: github.repository == 'teixemf/repocache'
+    if: github.repository == 'repocache-project/repocache'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -71,7 +71,7 @@ jobs:
   preflight:
     name: Preflight both real snapshot artifacts (read only)
     needs: [resolve]
-    if: github.repository == 'teixemf/repocache'
+    if: github.repository == 'repocache-project/repocache'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -100,7 +100,7 @@ jobs:
   # output survives the cross-job handoff. No write token or third-party Actions.
   handoff-verify:
     name: Verify unprivileged cross-job snapshot handoff
-    if: github.event_name == 'pull_request' && github.repository == 'teixemf/repocache'
+    if: github.event_name == 'pull_request' && github.repository == 'repocache-project/repocache'
     needs: [preflight]
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -140,7 +140,7 @@ jobs:
 
   publish:
     name: Submit exact verified snapshots (protected main only)
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'teixemf/repocache'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'repocache-project/repocache'
     needs: [preflight]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -166,7 +166,7 @@ jobs:
           import urllib.error
           import urllib.request
           
-          REPO = "teixemf/repocache"
+          REPO = "repocache-project/repocache"
           NAMES = {
               "deps/requirements-debian13-py313.txt",
               "deps/requirements-almalinux10-py312.txt",
@@ -327,7 +327,7 @@ jobs:
               }, "Unexpected snapshot job identity")
               require(payload["detector"] == {
                   "name": "repocache-verified-wheel-metadata",
-                  "version": "0.1.0", "url": "https://github.com/teixemf/repocache",
+                  "version": "0.1.0", "url": "https://github.com/repocache-project/repocache",
               }, "Unexpected snapshot detector identity")
               manifests = payload["manifests"]
               require(isinstance(manifests, dict) and set(manifests) == NAMES,

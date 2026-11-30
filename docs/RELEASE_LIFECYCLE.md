@@ -120,14 +120,11 @@ and `release/v0.4.0`, are retained for audit without repurposing them.
   final signed artifact produced after promotion to `main`. Apply the
   release policy's actual stage gates to their intended phase, not to a
   superficially similar prior SHA.
-- **Do not weaken version-specific trust.** The original
-  `scripts/draft_release_gate.py` is deliberately pinned to its
-  initially reviewed `v0.5.0` test profile. Since v0.5.0 public
-  publication was canceled, issue #76 must separately adapt and prove
-  the actual v0.6.0 signed-candidate policy before any genuine v0.6.0
-  Draft Release is accepted. Future versions similarly need their actual
-  prior-public baseline, policy and real signature evidence; a generic
-  branch naming convention cannot preapprove them.
+- **Version-specific trust.** The reviewed `scripts/draft_release_gate.py`
+  accepts only the v0.6.0 clean-first profile and refuses prior installed
+  versions. Genuine owner-signed candidate and postpublication evidence
+  remain required under #76 and #88. Future versions require separate
+  review of their compatibility policy, source identity and signatures.
 - **Hotfixes.** Create a small reviewed hotfix PR directly to `main`
   only when justified and explicitly authorized; then propagate the
   accepted fix to each affected active `integration/*` and

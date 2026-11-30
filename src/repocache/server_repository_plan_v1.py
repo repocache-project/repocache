@@ -246,7 +246,12 @@ def propose_automatic_repository_id(
 
     # Hash the canonical identity rather than an input-supplied display name.
     # Tombstones prevent reuse, even when the same upstream is added later.
-    for nonce in range(256):
+    # A fixed 256-attempt cap could falsely exhaust a valid all-time ledger
+    # with 256 retired candidates. Try at most N+1 distinct deterministic
+    # nonces for N reserved IDs: bounded by the validated 10,000-entry ledger
+    # and enough to find a free candidate absent a cryptographic collision.
+    # This remains a CALLER SNAPSHOT ONLY, not an authoritative reservation.
+    for nonce in range(len(reservations) + 1):
         digest = hashlib.sha256(
             (canonical + "#" + str(nonce)).encode("utf-8")
         ).hexdigest()
@@ -256,3 +261,275 @@ def propose_automatic_repository_id(
                     "repository_id": identifier, "existing": False,
                     "id_eligibility": "CALLER_SNAPSHOT_ONLY"}
     raise RepositoryPlanError("automatic ID: reservation conflict")
+
+
+
+def plan_batch_repository_removals(
+    current_document: dict[str, Any],
+    *,
+    current_generation: int,
+    repository_ids: tuple[str, ...] = (),
+    all_repositories: bool = False,
+) -> dict[str, Any]:
+    """Prepare one inert batch remove with stable per-target no-op outcomes.
+
+    This implements the frozen CLI *semantics* for remove ID.../--all without
+    exposing a new CLI command, mutating trusted state, touching NGINX, or
+    deleting any cache. The future authenticated #31 writer must hold its
+    actual transaction lock and journal, preserve all-time retired IDs, and
+    verify activation/catalog changes before using any proposed state.
+    """
+    if type(current_generation) is not int or not 0 <= current_generation <= MAX_INT:
+        raise RepositoryPlanError("batch removal: invalid generation")
+    if type(all_repositories) is not bool:
+        raise RepositoryPlanError("batch removal: invalid scope")
+    if (type(repository_ids) is not tuple
+            or len(repository_ids) > 500
+            or (all_repositories and repository_ids)
+            or (not all_repositories and not repository_ids)):
+        raise RepositoryPlanError("batch removal: invalid selector")
+    # Refuse malformed or repeated IDs at the command boundary, before any
+    # candidate creation. A missing *valid* ID is a no-op, never an error.
+    selected: list[str] = []
+    for value in repository_ids:
+        selected.append(_id(value))
+    if len(set(selected)) != len(selected):
+        raise RepositoryPlanError("batch removal: duplicate selector")
+    try:
+        base = validate_install_document(current_document, for_apply=True)
+    except (ValueError, TypeError, RecursionError):
+        raise RepositoryPlanError("batch removal: invalid document") from None
+    if base["expected_state_generation"] != current_generation:
+        raise RepositoryPlanError("batch removal: stale generation")
+    if any("id" not in value for value in base["repositories"]):
+        raise RepositoryPlanError("batch removal: durable identifiers required")
+
+    present = {value["id"] for value in base["repositories"]}
+    if all_repositories:
+        selected = sorted(present)
+    drop = present.intersection(selected)
+    draft = copy.deepcopy(base)
+    draft["repositories"] = [
+        value for value in draft["repositories"] if value["id"] not in drop
+    ]
+    try:
+        candidate = validate_install_document(draft, for_apply=True)
+    except (ValueError, TypeError, RecursionError):
+        raise RepositoryPlanError("batch removal: candidate invalid") from None
+    return {
+        "schema_version": 1,
+        "status": "BATCH_REMOVE_PLAN_ONLY",
+        "operation": "remove",
+        "expected_state_generation": current_generation,
+        "selected_all": all_repositories,
+        "per_repository": [
+            {"repository_id": name,
+             "result": "REMOVE_CANDIDATE" if name in drop else "ALREADY_ABSENT"}
+            for name in selected
+        ],
+        "changed": candidate != base,
+        "retired_ids_proposed": sorted(drop),
+        "candidate_document": candidate,
+        "cache_retained": True,
+        "retirement_ledger_persisted": False,
+        "operator_authorization_verified": False,
+        "native_nginx_routes_reconciled": False,
+        "active_catalog_reconciled": False,
+        "authorizes_nginx_activation": False,
+        "authorizes_catalog_publication": False,
+        "authorizes_cache_purge": False,
+        "authorizes_state_write": False,
+    }
+
+
+# #95 — bounded, non-authorizing all-or-nothing multi-add intent.
+class BatchRepositoryAddError(ValueError):
+    """Redacted static refusal at the multi-add input boundary."""
+
+
+def plan_batch_repository_additions(
+    current_document: dict[str, Any], *, current_generation: int,
+    proposed_repositories: tuple[dict[str, Any], ...],
+    reserved_ids: set[str] | frozenset[str],
+) -> dict[str, Any]:
+    """Preview distinct repository adds as one all-or-nothing candidate.
+
+    An ID-omitted proposal obtains a deterministic suggestion from the
+    validated canonical upstream/layout identity. Existing exact matches
+    are no-op candidates. Different definitions for an occupied ID,
+    repeated targets, duplicate upstream identities and historical
+    tombstones refuse the WHOLE preview. The caller's supplied reservation
+    set is not proof of a protected all-time, transaction-locked ledger.
+    """
+    if (type(current_generation) is not int
+            or not 0 <= current_generation <= MAX_INT):
+        raise BatchRepositoryAddError("BATCH_ADD_GENERATION_INVALID")
+    # A bounded 64-item pure batch avoids quadratic repeated schema checks
+    # becoming an adversarial untrusted-input work amplifier. Installed
+    # transaction sizing remains independently governed.
+    if (type(proposed_repositories) is not tuple
+            or not 1 <= len(proposed_repositories) <= 64
+            or any(type(row) is not dict for row in proposed_repositories)):
+        raise BatchRepositoryAddError("BATCH_ADD_PROPOSALS_INVALID")
+    try:
+        base = validate_install_document(current_document, for_apply=True)
+        if base["expected_state_generation"] != current_generation:
+            raise BatchRepositoryAddError("BATCH_ADD_STALE_GENERATION")
+        if any("id" not in item for item in base["repositories"]):
+            raise BatchRepositoryAddError("BATCH_ADD_UNALLOCATED_ID")
+        # Check and freeze caller-owned reservation snapshot before planning;
+        # it is still untrusted, never durable or authoritative.
+        reservations = set(_reserved_snapshot(base, reserved_ids))
+    except BatchRepositoryAddError:
+        raise
+    except (RepositoryPlanError, ValueError, TypeError, RecursionError, OverflowError):
+        raise BatchRepositoryAddError("BATCH_ADD_BASE_INVALID") from None
+
+    candidate = base
+    per_repository: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for proposed in proposed_repositories:
+        try:
+            auto = "id" not in proposed
+            if auto:
+                proposed_id = propose_automatic_repository_id(
+                    candidate, proposed, current_generation=current_generation,
+                    reserved_ids=reservations,
+                )["repository_id"]
+                complete = {**proposed, "id": proposed_id}
+            else:
+                proposed_id = proposed["id"]
+                complete = proposed
+            if type(proposed_id) is not str or proposed_id in seen:
+                raise ValueError("duplicate batch target")
+            previous = candidate
+            plan = plan_repository_change(
+                previous, current_generation=current_generation,
+                operation="add", proposed_repository=complete,
+                reserved_ids=reservations,
+            )
+            candidate = plan["candidate_document"]
+            seen.add(proposed_id)
+            reservations.add(proposed_id)
+            per_repository.append({
+                "repository_id": proposed_id,
+                "id_assignment": "AUTO_SUGGESTED" if auto else "EXPLICIT",
+                "result": "ADD_CANDIDATE" if plan["changed"] else "ALREADY_PRESENT",
+            })
+        except (RepositoryPlanError, ValueError, TypeError, RecursionError,
+                OverflowError):
+            raise BatchRepositoryAddError("BATCH_ADD_REPOSITORY_INVALID") from None
+
+    return {
+        "schema_version": 1,
+        "status": "BATCH_ADD_PLAN_ONLY",
+        "expected_state_generation": current_generation,
+        "changed": candidate != base,
+        "per_repository": per_repository,
+        "candidate_document": candidate,
+        "id_eligibility": "CALLER_SNAPSHOT_ONLY",
+        "all_time_reservation_ledger_persisted": False,
+        "operator_authorization_verified": False,
+        "native_nginx_routes_reconciled": False,
+        "active_catalog_reconciled": False,
+        "authorizes_state_write": False,
+        "authorizes_nginx_activation": False,
+        "authorizes_catalog_publication": False,
+        "authorizes_cache_cleanup": False,
+    }
+
+
+class BatchRepositoryUpdateError(ValueError):
+    """A multi-repository config-only update was refused without source data."""
+
+
+def plan_batch_repository_updates(
+    current_document: dict[str, Any], *, current_generation: int,
+    proposed_repositories: tuple[dict[str, Any], ...],
+) -> dict[str, Any]:
+    """Propose up to 64 atomic, identity-preserving repository updates.
+
+    Existing cache identifiers must NEVER be rebound to a different
+    canonical origin/layout in this bounded batch: old cache data and the
+    previous publisher trust context could otherwise be served from the
+    same namespace. A source/layout migration is a separate, authenticated
+    add/retire operation, never an implicit in-place cache adoption.
+
+    This function produces only a validated dry-run document. A real writer
+    must still authenticate current generation/owner under the #31 lock,
+    verify signing references, stage/pin NGINX and reconcile the catalog.
+    """
+    if (type(current_generation) is not int
+            or not 0 <= current_generation <= MAX_INT):
+        raise BatchRepositoryUpdateError("BATCH_UPDATE_GENERATION_INVALID")
+    if (type(proposed_repositories) is not tuple
+            or not 1 <= len(proposed_repositories) <= 64
+            or any(type(item) is not dict for item in proposed_repositories)):
+        raise BatchRepositoryUpdateError("BATCH_UPDATE_SELECTOR_INVALID")
+    try:
+        base = validate_install_document(current_document, for_apply=True)
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        raise BatchRepositoryUpdateError("BATCH_UPDATE_DOCUMENT_INVALID") from None
+    if base["expected_state_generation"] != current_generation:
+        raise BatchRepositoryUpdateError("BATCH_UPDATE_STALE_GENERATION")
+    if any("id" not in row for row in base["repositories"]):
+        raise BatchRepositoryUpdateError("BATCH_UPDATE_UNALLOCATED_ID")
+
+    originals = {row["id"]: row for row in base["repositories"]}
+    selected: set[str] = set()
+    candidate = base
+    outcomes: list[dict[str, str]] = []
+    to_reconcile: set[str] = set()
+    for proposed in proposed_repositories:
+        try:
+            rid = _id(proposed.get("id"))
+            if rid not in originals or rid in selected:
+                raise ValueError("unknown or repeated repository")
+            # Validate one complete proposal in its actual deployment
+            # context *before* computing an identity or making any copy.
+            reviewed = _validated_candidate(base, proposed)
+            if _canonical_identity(reviewed) != _canonical_identity(originals[rid]):
+                raise ValueError("immutable cache source identity")
+            planned = plan_repository_change(
+                candidate, current_generation=current_generation,
+                operation="update", repository_id=rid,
+                proposed_repository=reviewed,
+            )
+            if planned["changed"] and (
+                originals[rid]["desired_state"] == "active"
+                or reviewed["desired_state"] == "active"
+            ):
+                to_reconcile.add(rid)
+            candidate = planned["candidate_document"]
+            selected.add(rid)
+            outcomes.append({
+                "repository_id": rid,
+                "result": "UPDATE_CANDIDATE" if planned["changed"]
+                          else "ALREADY_CURRENT",
+            })
+        except (RepositoryPlanError, ValueError, TypeError, OverflowError,
+                RecursionError):
+            # No partial candidate or per-target contents escape on failure.
+            raise BatchRepositoryUpdateError(
+                "BATCH_UPDATE_REPOSITORY_INVALID"
+            ) from None
+    return {
+        "schema_version": 1,
+        "status": "BATCH_UPDATE_PLAN_ONLY",
+        "expected_state_generation": current_generation,
+        "changed": candidate != base,
+        "per_repository": outcomes,
+        "candidate_document": candidate,
+        "identity_preserved_for_all_updated_repositories": True,
+        "active_route_reconciliation_candidate_ids": sorted(to_reconcile),
+        "authorizes_existing_cache_reuse": False,
+        "operator_authorization_verified": False,
+        "protected_state_generation_verified": False,
+        "upstream_signing_trust_verified": False,
+        "native_nginx_routes_reconciled": False,
+        "active_catalog_reconciled": False,
+        "authorizes_nginx_activation": False,
+        "authorizes_catalog_publication": False,
+        "authorizes_state_write": False,
+        "authorizes_cache_cleanup": False,
+    }

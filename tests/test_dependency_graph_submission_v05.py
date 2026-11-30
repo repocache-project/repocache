@@ -72,7 +72,7 @@ def _graph(target):
         "job": {"id": SHA, "correlator": f"repocache-v05-wheelmeta-{target}"},
         "detector": {
             "name": "repocache-verified-wheel-metadata",
-            "version": "0.1.0", "url": "https://github.com/teixemf/repocache",
+            "version": "0.1.0", "url": "https://github.com/repocache-project/repocache",
         },
         "scanned": "2026-11-01T00:00:00Z",
         "manifests": manifests,
@@ -155,7 +155,7 @@ def test_unprivileged_event_must_not_make_an_api_call(monkeypatch):
     graphs = [_graph(t) for t in TARGETS]
     monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
     monkeypatch.setenv("GITHUB_REF", "refs/pull/206/merge")
-    monkeypatch.setenv("GITHUB_REPOSITORY", "teixemf/repocache")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "repocache-project/repocache")
     monkeypatch.setenv("GITHUB_SHA", SHA)
     monkeypatch.setenv("GITHUB_TOKEN", "dummy")
     import scripts.ci_dependency_graph_submit_v05 as module
@@ -170,7 +170,7 @@ def test_stale_main_refuses_submission_before_post(monkeypatch):
     graphs = [_graph(t) for t in TARGETS]
     for key, val in {
         "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
-        "GITHUB_REPOSITORY": "teixemf/repocache", "GITHUB_SHA": SHA,
+        "GITHUB_REPOSITORY": "repocache-project/repocache", "GITHUB_SHA": SHA,
         "GITHUB_TOKEN": "mock-token",
     }.items():
         monkeypatch.setenv(key, val)
@@ -189,7 +189,7 @@ def test_exact_main_single_atomic_post(monkeypatch):
     graphs = [_graph(t) for t in TARGETS]
     for key, val in {
         "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
-        "GITHUB_REPOSITORY": "teixemf/repocache", "GITHUB_SHA": SHA,
+        "GITHUB_REPOSITORY": "repocache-project/repocache", "GITHUB_SHA": SHA,
         "GITHUB_TOKEN": "mock-token",
     }.items():
         monkeypatch.setenv(key, val)
@@ -273,7 +273,7 @@ def test_publisher_requires_explicit_success_not_accepted(
     graphs = [_graph(t) for t in TARGETS]
     for key, value in {
         "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
-        "GITHUB_REPOSITORY": "teixemf/repocache", "GITHUB_SHA": SHA,
+        "GITHUB_REPOSITORY": "repocache-project/repocache", "GITHUB_SHA": SHA,
         "GITHUB_TOKEN": "test-token-never-log",
     }.items():
         monkeypatch.setenv(key, value)
@@ -374,7 +374,7 @@ def test_github_api_transport_requires_correct_status_and_object(
     class Opener:
         def open(self, request, timeout):
             assert request.full_url == (
-                "https://api.github.com/repos/teixemf/repocache/dependency-graph/snapshots"
+                "https://api.github.com/repos/repocache-project/repocache/dependency-graph/snapshots"
             )
             assert request.get_method() == "POST"
             assert timeout == 30
@@ -382,7 +382,7 @@ def test_github_api_transport_requires_correct_status_and_object(
 
     monkeypatch.setattr(module.urllib.request, "build_opener",
                         lambda *args: Opener())
-    path = "/repos/teixemf/repocache/dependency-graph/snapshots"
+    path = "/repos/repocache-project/repocache/dependency-graph/snapshots"
     if accepted:
         assert module.github_api("dummy", path, {"version": 0}) == {
             "result": "SUCCESS"
@@ -406,7 +406,7 @@ def test_github_api_transport_errors_never_echo_token(monkeypatch, error_kind):
 
     monkeypatch.setattr(module.urllib.request, "build_opener",
                         lambda *args: Opener())
-    path = "/repos/teixemf/repocache/dependency-graph/snapshots"
+    path = "/repos/repocache-project/repocache/dependency-graph/snapshots"
     with pytest.raises(GraphRefused) as error:
         module.github_api("test-token-never-log", path, {"version": 0})
     assert "test-token-never-log" not in str(error.value)
@@ -417,7 +417,7 @@ def test_mocked_branch_response_must_be_object_with_commit(monkeypatch, invalid)
     graphs = [_graph(t) for t in TARGETS]
     for key, value in {
         "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
-        "GITHUB_REPOSITORY": "teixemf/repocache", "GITHUB_SHA": SHA,
+        "GITHUB_REPOSITORY": "repocache-project/repocache", "GITHUB_SHA": SHA,
         "GITHUB_TOKEN": "dummy",
     }.items():
         monkeypatch.setenv(key, value)
@@ -521,7 +521,7 @@ def test_unprivileged_preflight_exports_complete_atomic_payload(monkeypatch, tmp
 
 @pytest.mark.parametrize("situation", [
     "success", "accepted", "stale", "missing", "wrong-sha",
-    "wrong-ref", "wrong-repo", "pr", "bad-json", "bad-base64",
+    "wrong-ref", "wrong-repo", "former-repo", "pr", "bad-json", "bad-base64",
     "bad-manifest", "bad-scope", "bad-edge", "forged-in-lock-edge",
     "forged-locked-version", "forged-build-version", "extra-manifest-field",
     "bad-scanned-type", "bad-scanned-format", "bool-version", "json-nan",
@@ -622,7 +622,8 @@ def test_actionless_write_job_refuses_bad_states(
     monkeypatch.setenv("GITHUB_REF", "refs/pull/206/merge" if situation == "wrong-ref"
                       else "refs/heads/main")
     monkeypatch.setenv("GITHUB_REPOSITORY", "another/repo" if situation == "wrong-repo"
-                      else "teixemf/repocache")
+                      else "teixemf/repocache" if situation == "former-repo"
+                      else "repocache-project/repocache")
     if situation == "missing-token":
         monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     else:
@@ -812,7 +813,7 @@ def test_inline_http_and_handoff_negative_fixtures_are_mutation_sensitive(
         monkeypatch.setenv("GITHUB_TOKEN", "synthetic-token-never-log")
         monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
         monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
-        monkeypatch.setenv("GITHUB_REPOSITORY", "teixemf/repocache")
+        monkeypatch.setenv("GITHUB_REPOSITORY", "repocache-project/repocache")
         monkeypatch.setenv("GITHUB_SHA", SHA)
         calls = []
 

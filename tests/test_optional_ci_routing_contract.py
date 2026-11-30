@@ -20,21 +20,33 @@ def triggers(name):
 
 
 def test_component_smokes_remain_manually_runnable_and_cover_shared_code():
+    from scripts.ci_supplemental_test_impact import select
+
     for name in CLIENT:
         section = triggers(name)
-        assert "  pull_request:\n    # " in section, name
-        assert "    paths:" in section and "  workflow_dispatch:" in section, name
-        assert "paths-ignore:" not in section
-        assert "\'.github/workflows/**\'" not in section
-        assert "\'src/repocache/**\'" not in section
-        for path in (
-            "'client/**'", "'src/repocache/core.py'",
-            "'src/repocache/cli.py'", "'scripts/*client*'",
-            "'tests/test_client*'", "'tests/test_cli*'",
-            "'tests/conftest.py'", "'pyproject.toml'",
-            "'deps/**'", "'.github/workflows/client-*.yml'",
-        ):
-            assert path in section, (name, path)
+        assert "  pull_request:" in section and "  workflow_dispatch:" in section, name
+        assert "    types: [opened, synchronize, reopened]" in section
+        assert "paths:" not in section and "paths-ignore:" not in section
+        source = (WF / name).read_text(encoding="utf-8")
+        assert "uses: ./.github/workflows/supplemental-test-impact.yml" in source
+        assert "needs.impact.outputs.client != 'false'" in source
+
+    # Every formerly path-filtered component must still run the client jobs.
+    patterns = (
+        ".github/workflows/client-*.yml", ".github/workflows/tests.yml",
+        ".github/workflows/offline-wheelhouse.yml", ".github/workflows/upgrade-distros.yml",
+        "client/**/*", "src/repocache/cli.py", "src/repocache/core.py",
+        "src/repocache/catalog.py", "src/repocache/upgrade.py", "src/repocache/updater.py",
+        "src/repocache/submission*.py", "scripts/*client*", "scripts/smoke_upgrade_distros.sh",
+        "scripts/smoke_release_bundle.sh", "scripts/build_release.py", "tests/test_client*",
+        "tests/test_cli*", "tests/conftest.py", "pyproject.toml", "deps/**/*",
+    )
+    for pattern in patterns:
+        paths = [path for path in ROOT.glob(pattern) if path.is_file()
+                 and "__pycache__" not in path.parts]
+        assert paths, pattern
+        for path in paths:
+            assert select([("M", path.relative_to(ROOT).as_posix())]).client, path
 
 
 def test_presign_operator_has_explicit_manual_and_component_runs():

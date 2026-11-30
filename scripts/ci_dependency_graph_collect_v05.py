@@ -21,7 +21,7 @@ from ci_dependency_graph_v05 import (
 )
 from ci_dependency_graph_submit_v05 import validate_snapshot
 
-PROJECT = "teixemf/repocache"
+PROJECT = "repocache-project/repocache"
 
 
 def collect(source: Path, target: str, sha: str, output: Path) -> dict:
