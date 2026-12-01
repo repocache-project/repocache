@@ -16,5 +16,5 @@ The [PR acceptance and review policy](docs/PR_REVIEW_GOVERNANCE.md) defines the 
 - Preserve APT/DNF failover, rollback, non-interactive CLI output and configuration safety.
 - Never add private credentials, internal domain names, operational logs or deployment identifiers.
 - For code changes, add appropriate regression, privilege-boundary and failure-path tests.
-- Use a focused task branch and a PR. **Every protected transition merge requires every original applicable criterion PASS, inspected required CI and separate explicit owner authorization for the exact PR, HEAD, base and effective diff.**
+- Create a focused, short-lived task branch from current protected `main` and target `main` with the development PR. **Every protected transition merge requires every original applicable criterion PASS, inspected required CI and separate explicit owner authorization for the exact PR, HEAD, base and effective diff.**
 - Report vulnerabilities privately via [SECURITY.md](SECURITY.md), never through a public issue.

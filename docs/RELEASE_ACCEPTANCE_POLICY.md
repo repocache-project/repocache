@@ -22,14 +22,7 @@ publish future releases before exercising their signed installers.
 
 ## Version-independent stabilization and final source identity
 
-For every selected stable `vX.Y.Z`, run feature acceptance on
-`integration/vX.Y.Z` and optionally alpha/beta host trials on the frozen
-`release/vX.Y.Z`, without claiming those preliminary test artifacts are
-the signed final candidate. The protected `main`/release rulesets currently
-require linear history and permit squash/rebase promotion; these methods may
-rewrite the source commit. **Promote first, then verify the resulting protected
-`main` source SHA, authorize the official stable tag and only afterwards
-perform the genuine owner-signed candidate Stage A against that exact SHA.**
+Freeze the reviewed source commit on protected `main` after scoped development and native evidence. Verify the resulting SHA and tree after squash/rebase. Optional alpha/beta trials use a pinned candidate. Before the official tag, resolve the [release tag authority blocker](RELEASE_LIFECYCLE.md#distribution-and-tag-authority) and obtain separate owner authorization. Perform genuine owner-signed candidate Stage A against the exact final source and bytes.
 The signed candidate must be accepted before Stage B publication.
 There is no default alpha/beta signing, publication or production activation.
 Follow [the generic lifecycle](RELEASE_LIFECYCLE.md) and preserve the actual

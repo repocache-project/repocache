@@ -1,5 +1,7 @@
 # Roadmap
 
+Plan new work by objective milestone. Assign a SemVer version to a delivered release. Existing version milestones retain their scope and history. The transition hold takes precedence over the delivery schedule below.
+
 GitHub [milestones](https://github.com/repocache-project/repocache/milestones) and original issue acceptance criteria are the live backlog and delivery record. This page summarizes approved release boundaries, not readiness.
 
 | Version | Approved boundary |

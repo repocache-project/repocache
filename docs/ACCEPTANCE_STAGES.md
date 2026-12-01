@@ -6,6 +6,8 @@ including future releases; no version-specific exception is implied.
 This process stages delivery and evidence; it does not narrow the accepted
 product, OS, CLI, security, compatibility, rollback or release requirements.
 
+An intermediate delivery records the owner-approved subset, exact main commit, executed evidence and outstanding criteria. Development integration, this delivery and native candidate validation each establish only their scoped results. Release requires separate authorization for the exact authenticated bytes. Final operational acceptance requires the owner's decision on the tested installation in the intended environment.
+
 ## Separate the deliverable from the final deployment proof
 
 **Stage A — implementation acceptance in CI.** Organize work into the smallest

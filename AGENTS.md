@@ -42,9 +42,9 @@ GitHub is the source of truth for *state*; accepted specifications and decisions
 
 ## 4. Mandatory change and merge process
 
-Follow the [transitional governance policy](docs/PR_REVIEW_GOVERNANCE.md#transitional-governance) for the temporary hold on unrelated feature integrations and the owner-approved exceptional PR route to `main` under issue #478 and milestone #5. Ordinary versioned routing below remains subject to that hold and exception.
+Protected `main` is the single authoritative development baseline. Create a focused, short-lived task branch from current protected `main` and target `main` with the development PR. Serialize protected integration under [PR governance](docs/PR_REVIEW_GOVERNANCE.md#transitional-governance). The transition hold on parallel development and unrelated feature integrations continues. Preserve historical integration and release refs. Each outstanding PR requires an individual owner decision before disposition.
 
-Follow [docs/DEVELOPMENT_WORKFLOW.md](docs/DEVELOPMENT_WORKFLOW.md) and the [generic release lifecycle](docs/RELEASE_LIFECYCLE.md). For any selected stable `vX.Y.Z`, route feature PRs to `integration/vX.Y.Z`, stabilization to `release/vX.Y.Z`, and only approved final promotions/hotfixes to `main`. Work in a focused branch and PR, trace a primary issue/milestone under [PR milestone governance](docs/PR_MILESTONE_GOVERNANCE.md), and read [testing evidence requirements](docs/TESTING.md).
+Trace the primary issue and objective milestone under [PR milestone governance](docs/PR_MILESTONE_GOVERNANCE.md). Follow [the development workflow](docs/DEVELOPMENT_WORKFLOW.md), [testing evidence requirements](docs/TESTING.md) and [the release lifecycle](docs/RELEASE_LIFECYCLE.md).
 
 **For every current or future milestone, apply [the acceptance-staging policy](docs/ACCEPTANCE_STAGES.md): complete and integrate independently accepted CI-verifiable code before one coordinated final booted-host campaign, preserving every original native/security/release gate.** A signed or installed production claim still requires its own evidence. Never hold unrelated safe CI work behind a VM-only release check, and never misstate an unimplemented privileged feature as complete.
 
