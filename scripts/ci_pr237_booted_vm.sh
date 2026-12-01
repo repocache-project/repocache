@@ -118,18 +118,37 @@ prepare_pinned_synthetic_source() {
   stage=pinned-pr249-synthetic-candidate
   # #249 was squash-merged at this exact protected integration commit.
   # Never trust a moving/deleted source PR branch or confuse source SHA
-  # with its accepted integration ancestry. Only a disposable local merge.
+  # with its accepted integration ancestry. Reconciled HEAD is content-proved.
   PR249_INTEGRATION_SHA=69b13b8882560b29515ec2405463b70e40c8aa44
   git fetch --no-tags origin +refs/heads/integration/v0.6.0:refs/remotes/origin/integration/v0.6.0
   git merge-base --is-ancestor "$PR249_INTEGRATION_SHA" refs/remotes/origin/integration/v0.6.0
-  git worktree add --detach "$tmp/combined-source" "$sha" >/dev/null
-  git -C "$tmp/combined-source" switch -c pr237-synthetic-vm-merge >/dev/null
-  git -C "$tmp/combined-source" config user.email "pr237-fixture@repocache.invalid"
-  git -C "$tmp/combined-source" config user.name "PR237 disposable synthetic CI"
-  git -C "$tmp/combined-source" merge --no-ff --no-edit "$PR249_INTEGRATION_SHA" >/dev/null
-  combined_sha="$(git -C "$tmp/combined-source" rev-parse HEAD)"
-  printf 'pr237_head=%s\npr249_integrated=%s\ncombined_disposable=%s\n' "$sha" "$PR249_INTEGRATION_SHA" "$combined_sha" > "$out/synthetic-source-provenance.txt"
-  git -C "$tmp/combined-source" archive HEAD | gzip -1 > "$tmp/combined-source.tar.gz"
+  local source_mode
+  source_mode="$(python3 -B scripts/ci_pr237_source_proof.py --head "$sha" \
+    --evidence "$out/synthetic-source-content-proof.json")"
+  case "$source_mode" in
+    reconciled-exact-head)
+      # The approved squash baseline contains #249 by content, not ancestry.
+      # Exercise the actual candidate, never reintroduce the old integration tree.
+      combined_sha="$sha"
+      git archive "$combined_sha" | gzip -1 > "$tmp/combined-source.tar.gz"
+      ;;
+    legacy-merge)
+      # Preserve the historical fixture route for pre-reconciliation branches.
+      git worktree add --detach "$tmp/combined-source" "$sha" >/dev/null
+      git -C "$tmp/combined-source" switch -c pr237-synthetic-vm-merge >/dev/null
+      git -C "$tmp/combined-source" config user.email "pr237-fixture@repocache.invalid"
+      git -C "$tmp/combined-source" config user.name "PR237 disposable synthetic CI"
+      if ! git -C "$tmp/combined-source" merge --no-ff --no-edit "$PR249_INTEGRATION_SHA"; then
+        git -C "$tmp/combined-source" diff --name-only --diff-filter=U >&2
+        echo 'Pinned legacy synthetic merge refused; see conflict paths above' >&2
+        return 1
+      fi
+      combined_sha="$(git -C "$tmp/combined-source" rev-parse HEAD)"
+      git -C "$tmp/combined-source" archive HEAD | gzip -1 > "$tmp/combined-source.tar.gz"
+      ;;
+    *) echo 'Unrecognized synthetic source mode' >&2; return 1 ;;
+  esac
+  printf 'pr237_head=%s\npr249_integrated=%s\ncombined_disposable=%s\nsource_mode=%s\n' "$sha" "$PR249_INTEGRATION_SHA" "$combined_sha" "$source_mode" > "$out/synthetic-source-provenance.txt"
   scp -i "$tmp/id_ed25519" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new \
     -o "UserKnownHostsFile=$tmp/known_hosts" -o LogLevel=ERROR \
     -P 2222 "$tmp/combined-source.tar.gz" pr237ci@127.0.0.1:combined.tar.gz

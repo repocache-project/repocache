@@ -360,11 +360,14 @@ def submit(snapshots: list[dict], sha: str) -> None:
     # Prevalidate and combine both target-specific manifests plus the build
     # manifest. One atomic POST avoids partially publishing one target.
     combined = combine_snapshots(snapshots)
-    branch = github_api(token, f"/repos/{REPOSITORY}/branches/main")
-    require(isinstance(branch, dict) and
-            isinstance(branch.get("commit"), dict) and
-            branch["commit"].get("sha") == sha,
-            "Protected main advanced since graph collection; refuse stale submission")
+    # Read the compact exact ref, not commit/signature metadata.
+    ref = github_api(token, f"/repos/{REPOSITORY}/git/ref/heads/main")
+    require(isinstance(ref, dict) and
+            ref.get("ref") == "refs/heads/main" and
+            isinstance(ref.get("object"), dict) and
+            ref["object"].get("type") == "commit" and
+            ref["object"].get("sha") == sha,
+            "Protected main advanced or returned an invalid ref; refuse submission")
     result = github_api(token, f"/repos/{REPOSITORY}/dependency-graph/snapshots",
                         combined)
     # HTTP 201 can acknowledge a stale/superseded submission. Only a

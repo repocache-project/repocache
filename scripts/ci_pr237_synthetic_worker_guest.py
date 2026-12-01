@@ -2,7 +2,8 @@
 """PR237-only synthetic Ed25519 -> ACTUAL native worker placement in a QEMU VM.
 
 This tests real host-root paths, not publisher trust, deployment authorization
-or service activation. #249 is combined read-only at a pinned exact SHA.
+or service activation. Source is the content-proved reconciled exact HEAD or
+legacy disposable merge with the pinned #249 integration commit.
 """
 from __future__ import annotations
 
@@ -43,7 +44,7 @@ def main() -> None:
         '"policy_sha256":"' + 'b'*64 + '","repository":"repocache-project/repocache",'
         '"schema":1,"version":"0.6.0","wheelhouse_sha256":"' + 'c'*64 + '"}'
     ).encode())["repository"] == "repocache-project/repocache"
-    print("PASS: exact pinned combined #249 v0.6 identity verifier observed")
+    print("PASS: exact synthetic source v0.6 canonical identity verifier observed")
 
     # All synthetic secrets stay inside this throwaway VM; never upload keys.
     private_root = Path("/root/pr237-synthetic-fixture")

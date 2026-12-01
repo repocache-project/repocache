@@ -41,6 +41,25 @@ isolated. The nine required checks, other live required contexts, protected
 rulesets, release/signing and final coordinated booted-host acceptance
 remain unchanged.
 
+### PR237 synthetic worker source after the governance reconciliation
+
+The booted QEMU scenarios retain the original signed-test-worker placement,
+invalid-signature and drift refusals, reboot and native operations. For a
+descendant of the approved #480 squash baseline, the host-side source proof
+checks immutable #249, approved integration and reconciled baseline Git objects
+by path, mode and blob. It explicitly accounts for four reviewed governance
+differences and two later integration changes to technical paths. It verifies
+the canonical identity verifier files against #249 and checks that all
+technical prerequisite paths remain regular tracked files in the exact HEAD.
+The worker is built from that exact HEAD, not a second historical merge.
+Intentional changes to the pinned identity files require review of this
+proof; other later technical changes are exercised by the existing tests.
+Pre-reconciliation branches retain the pinned disposable merge route.
+An unavailable pin, invalid ancestry, missing prerequisite or content proof
+mismatch fails closed; no fallback is permitted after a failed reconciled
+proof. The evidence records source mode and per-path blob/mode identities.
+This is synthetic CI evidence only, not owner signing or original acceptance.
+
 At handoff, record UTC time, outstanding run links and a conservative
 completion window based on recent comparable completed runs including
 queue delay. If there is independent approved work that will not invalidate

@@ -385,10 +385,13 @@ jobs:
                       ), "Forged or missing reviewed handoff adjacency")
               # No checkout, artifact downloader, package install, or third-party Action
               # executes in this write-token job. Validation ran in read-only preflight.
-              branch = api(token, "/branches/main")
-              require(isinstance(branch.get("commit"), dict)
-                      and branch["commit"].get("sha") == sha,
-                      "Protected main advanced before submission")
+              # Read the compact exact ref, not commit/signature metadata.
+              ref = api(token, "/git/ref/heads/main")
+              require(ref.get("ref") == "refs/heads/main"
+                      and isinstance(ref.get("object"), dict)
+                      and ref["object"].get("type") == "commit"
+                      and ref["object"].get("sha") == sha,
+                      "Protected main advanced or returned an invalid ref before submission")
               response = api(token, "/dependency-graph/snapshots", payload)
               require(response.get("result") == "SUCCESS",
                       "GitHub dependency submission did not report SUCCESS")
