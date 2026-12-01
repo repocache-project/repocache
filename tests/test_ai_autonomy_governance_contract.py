@@ -69,3 +69,59 @@ def test_live_queue_configuration_is_not_implicit_pilot_authorization():
     lifecycle = read("docs/RELEASE_LIFECYCLE.md")
     assert "historical migration" in lifecycle
     assert "## Before allowing parallel AI sessions to resume" not in lifecycle
+
+
+def test_new_development_uses_current_main_at_operational_entrypoints():
+    for path in (
+        "AGENTS.md", "CONTRIBUTING.md", "docs/DEVELOPMENT_WORKFLOW.md",
+        "docs/DEVELOPMENT_FAST_PATH.md", "docs/RELEASE_LIFECYCLE.md",
+        ".github/pull_request_template.md",
+    ):
+        text = read(path)
+        assert any("short-lived" in line and line.count("`main`") >= 2
+                   for line in text.splitlines()), path
+        assert "Send feature PRs to this lane" not in text, path
+        assert "route normal feature work for every selected" not in text, path
+
+
+def test_each_escalation_and_control_keeps_its_substance():
+    policy = read("docs/PR_REVIEW_GOVERNANCE.md")
+    criteria = {
+        "ESC": (
+            "approved requirement", "significant architectural change",
+            "reduction of protection", "mandatory controls would change",
+            "external dependency has material impact", "difficult to reverse",
+            "acceptance criteria cannot be met", "uncertainty has material consequences",
+            "maintenance burden would materially increase", "operational acceptance",
+        ),
+        "CTL": (
+            "functional and technical scope", "resolve mandatory escalations",
+            "trusted producers", "implementation and its consequences",
+            "never weaken", "live exact head/base", "issue, milestone and pr",
+            "resulting protected commit/tree", "pass / fail / not verified",
+            "no unauthorized direct or force push",
+        ),
+    }
+    for prefix, obligations in criteria.items():
+        for number, obligation in enumerate(obligations, 1):
+            row, = (line for line in policy.splitlines()
+                    if line.startswith(f"| {prefix}-{number:03d} |"))
+            assert obligation in row.lower(), row
+
+
+def test_policy_adoption_and_release_cannot_grant_standing_authority():
+    policy = read("docs/PR_REVIEW_GOVERNANCE.md")
+    for condition in (
+        "P4 policy adoption grants no standing authority",
+        "Only after T5/P5 validation and explicit owner activation",
+        "every applicable CTL, no unresolved ESC",
+        "A mandatory boundary that cannot be demonstrated blocks",
+        "Prior gate acceptance does not carry into P5",
+        "owner explicitly reinstates a validated boundary",
+    ):
+        assert condition in policy
+    release = read("docs/RELEASE_LIFECYCLE.md")
+    for boundary in ("OQ-007", "FR-018", "SR-011", "#25436613",
+                     "Publication is **NO-GO**", "its eight assets",
+                     "refusal of unsigned or tampered sources"):
+        assert boundary in release

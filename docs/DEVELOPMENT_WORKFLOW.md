@@ -63,8 +63,7 @@ accepted safe CI increment.
 
 ## 3. Implementation and integration
 
-- Use a dedicated feature/docs/test/fix branch from a verified base. Respect protected `main`, `release/*` and `integration/*` branches, PR-only routing, strict checks and no force/deletion bypass.
-- Apply the [transitional hold and exceptional routing](PR_REVIEW_GOVERNANCE.md#transitional-governance) to transition work tracked under issue #478 and milestone #5. Outside the exception, route normal feature work for every selected `vX.Y.Z` to `integration/vX.Y.Z`, stabilization-only fixes to `release/vX.Y.Z` after an approved cut, and accepted final release promotions or urgent hotfixes to `main`. The official stable tag/sign process follows the newly verified protected-main SHA after permitted linear-history promotion. See the [version-independent release lifecycle](RELEASE_LIFECYCLE.md).
+- Create a focused, short-lived task branch from current protected `main` and target `main` with the development PR. Serialize protected integration and preserve historical refs. Apply the [transitional hold](PR_REVIEW_GOVERNANCE.md#transitional-governance) and [release lifecycle](RELEASE_LIFECYCLE.md).
 - Never bulk retarget or merge a stacked PR chain: review ancestry, transferred changes and exact current-base diff. Prefer narrow reconciliation where original changes have already been integrated.
 - Preserve functional and security boundaries: Debian 13 and AlmaLinux 10 only, approved client/CLI contracts, APT/DNF failover, safe NGINX/systemd/SELinux operation, secrets isolation, signed metadata and recovery.
 - Add relevant unit, integration, CLI, installation, upgrade, negative-path, failure-injection, regression and security tests. Update English documentation and migration notes in the same PR as code that changes behavior.

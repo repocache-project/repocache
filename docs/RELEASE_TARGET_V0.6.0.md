@@ -50,7 +50,7 @@ Each remains open until its **original** applicable acceptance criteria have exe
 
 ## Order and definition of done
 
-1. **Integrate core source safely:** reconcile current `main`, the protected integration lanes, merged preparatory work and overlapping open PRs for #18/#26/#27/#28/#29/#31/#64/#95/#97. No mass retarget, forced merge or duplicate implementation.
+1. **Integrate core source safely:** start from the accepted protected `main` baseline and check overlapping open PRs for #18/#26/#27/#28/#29/#31/#64/#95/#97. No mass retarget, forced merge or duplicate implementation.
 2. **Complete the operational system:** native packages and NGINX service, secured repositories, auto-DNS refresh, persistent cache and state, TLS, controlled reload, CLI lifecycle, active-only catalog, opt-in client sync and rollback.
 3. **Prove installed functionality:** use the exact packaged candidate on clean Debian 13 and AlmaLinux 10. Fetch authentic test repository metadata and package payloads through the server, repeat requests and measure verified cache reuse, validate APT/DNF fallback, native service controls and failure/recovery on both targets.
 4. **Freeze and review final versioned v0.6.0 source:** reject unsupported legacy state, preserve all applicable exact-revision security and recovery checks. Version labels or a milestone percentage are not readiness evidence.

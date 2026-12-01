@@ -1,7 +1,7 @@
 ## Change
 
 Primary issue: #N
-Target milestone / branch:
+Objective milestone / target branch (normally `main` from a short-lived branch based on current `main`):
 **What changed and why?** (2–4 sentences)
 Substantive AI assistance, if any:
 

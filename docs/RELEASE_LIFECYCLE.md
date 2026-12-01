@@ -1,81 +1,17 @@
 # Release lifecycle — any maintainer-selected stable vX.Y.Z
 
-**Process decision (2026-11-03):** the maintainer chose separate integration,
-stabilization and stable-source lanes for every future version. This document
-specifies the workflow without silently approving any feature, milestone,
-version tag, private-key operation, merge or release publication. It does
-not rewrite historical v0.4.0 provenance. Public v0.5.0 was canceled; next
-public target is v0.6.0 (complete working Debian 13 / AlmaLinux 10 server).
+Protected `main` is the single authoritative development baseline. Create short-lived task branches from current `main` and open focused PRs targeting `main`. Serialize protected integration and verify the resulting source commit SHA and tree under the [transition authority hold](PR_REVIEW_GOVERNANCE.md#transitional-governance). Apply the [acceptance stages](ACCEPTANCE_STAGES.md) and original native/security criteria to each deliverable.
 
-**Adoption:** apply this routing only after the relevant workflow and
-documentation PRs are accepted and merged on the protected source branch.
-A draft/unmerged policy is not an effective rule. The current default-branch
-workflows and effective GitHub rulesets are the operational authority.
-
-During the governance transition, the
-[transitional policy](PR_REVIEW_GOVERNANCE.md#transitional-governance)
-controls the hold on unrelated feature integrations and the exceptional
-governance and reconciliation PR route to `main`. The lifecycle below
-governs ordinary releases.
-
-## Adopted routing and session continuity (verified 2026-11-09)
-
-The one-time bootstrap sequence (PRs #230, #183 and #231) is **historical migration context**, not an ongoing pause condition. Protected `main` was verified at `63fae6adada334492081c598a3045f238f40a7c6` (PR #245); `integration/v0.6.0` at `d53782ed01e1f85686f10279fd3c7eea6d7f6720`; and `integration/v0.7.0` at `8c43d6b1fefd101f46ffb8a199ceff2c82f7c957`. Both active integration lanes received the required `merge_group` triggers through PRs #242/#243. Successful `merge_group` runs on 2026-11-07 do not prove native-host, publisher signing, negative queue tests or release acceptance.
-
-Check current target heads, rulesets and CI when resuming. If one lane's required checks or acceptance are missing, block **that integration**, not independent approved work. Future release routing remains constrained by the maintainer-selected version, actual protected branch rules and original acceptance.
-
-## Universal acceptance scheduling
-
-For any `vX.Y.Z`, use the
-[three-stage implementation/native/publisher model](ACCEPTANCE_STAGES.md).
-Complete approved, CI-verifiable Stage-A implementation on the selected
-`integration/vX.Y.Z` lane first; do not wait for the final native campaign
-to integrate genuinely non-activating, fully accepted code. Prepare the
-complete booted-VM acceptance runbook before a release cut and consolidate
-the necessary Stage-B host tests on the assembled installable candidate.
-The stabilization and publisher sequence below is unchanged: no Stage-A
-merge implies release readiness, final signed identity or approval to
-promote to `main`. An issue-specific pre-merge native/security criterion
-remains mandatory unless an authenticated maintainer scope amendment
-explicitly authorizes a narrower Stage-A deliverable.
-
-## Branches and allowed changes
-
-| Ref | Purpose | Allowed changes |
-| --- | --- | --- |
-| `feat/*`, `fix/*`, `ci/*`, `docs/*`, `test/*` | Focused working branches | Issue-scoped changes with test evidence and PR |
-| `integration/vX.Y.Z` | Version-specific functional integration | Individually accepted feature PRs and necessary backports |
-| `release/vX.Y.Z` | Frozen stabilization candidate, optional lab alpha/beta | Only essential reviewed fixes, tests and acceptance evidence |
-| `main` | Stable source and official release ancestry | Separately approved release promotions and emergency hotfixes |
-| `refs/tags/vX.Y.Z` | Official stable immutable source identity | Created only after `main` promotion, with separate owner approval |
-
-The version is the maintainer-selected canonical stable `vMAJOR.MINOR.PATCH`
-identifier; this is a template for any future release, not a list of
-hard-coded versions. For each release, record the actual version, issue
-milestone, approved scope, dependencies and baseline, and inspect current
-branch rules. Existing historical refs, including `integration/v0.5.0`
-and `release/v0.4.0`, are retained for audit without repurposing them.
+Preserve `integration/vX.Y.Z` and `release/vX.Y.Z` refs and their evidence. PRs #230, #183 and #231 are historical migration records. The `integration/v0.6.0` baseline was reconciled in #480. The queue on `integration/v0.7.0` retains its existing protections. A blocked release permits independent approved work within the transition hold.
 
 ## Ordered execution
 
-1. **Plan and select version.** The maintainer expressly defines the next
-   public target and its release acceptance scope. Create or select the
-   correctly governed milestone; do not move existing issues or add
-   requirements automatically.
-2. **Integration.** Establish `integration/vX.Y.Z` from the verified
-   accepted baseline. If work depends on another still-open integration
-   lane, reconcile dependencies explicitly rather than copying unfinished
-   code. Send feature PRs to this lane, not `main`. Verify nine required
-   check contexts and full original applicable criteria on the exact HEAD.
-   The live `integration/*` ruleset controls updates.
-3. **Stabilization cut.** Once feature scope is accepted for the release,
-   create `release/vX.Y.Z` at a specifically approved integration commit.
-   Freeze feature additions. Permit only minimal separately reviewed
-   candidate fixes and native operational acceptance. The live
-   `release/*` ruleset controls updates. Re-run tests after every change.
+1. Select the objective and approved scope. Assign SemVer to delivered versions.
+2. Integrate accepted development increments through protected PRs. Verify strict checks and the exact result of squash or rebase.
+3. Identify the candidate by protected main commit, tree and reviewed dependency set. Retest any change. Coordinate booted native acceptance for the assembled candidate.
 4. **Optional pre-release host trials.** A bounded `alpha` or `beta`
-   experiment may install a byte-identifiable candidate from the release
-   branch on disposable or purpose-built Debian 13 / AlmaLinux 10 machines,
+   experiment may install a byte-identifiable candidate from the frozen
+   main commit on disposable or purpose-built Debian 13 / AlmaLinux 10 machines,
    with owner approval for the test environment and explicit rollback.
    Record the source SHA, asset hashes, host OS/kernel/systemd/SELinux,
    commands, outcomes and failures. These are **not** stable releases or
@@ -83,16 +19,9 @@ and `release/v0.4.0`, are retained for audit without repurposing them.
    signing keys for improvised test artifacts or expose production services.
    No prerelease tag, GitHub publication, production deployment or new
    artifact profile is implicitly authorized. Skipping alpha/beta is valid.
-5. **Promote to protected main.** Complete the stabilization-stage criteria
-   before opening a release-to-`main` PR. GitHub's current `main` and
-   `release/*` ruleset requires **linear history** and allows only
-   `squash` / `rebase` PR merges. Consequently a promotion may produce
-   a **new source commit SHA**, even if file contents are identical. Recheck
-   all required contexts, source identity and applicable change acceptance
-   on the resulting protected `main` commit. Never claim the older
-   release-branch commit itself was merged unchanged if it was rewritten.
-6. **Freeze final source and build.** Only the newly verified protected
-   `main` source is eligible for the official stable tag. A separate
+5. **Verify the final candidate.** Record the scoped acceptance, native results and exact protected source before authorizing a release build.
+6. **Freeze final source and build.** Only the newly verified
+   protected `main` source is eligible for the official stable tag. A separate
    owner authorization is required for that exact tag/SHA and manual
    `.github/workflows/release.yml` dispatch. This existing workflow
    enforces that the tagged source is an ancestor of `main`, that the tag
@@ -114,22 +43,21 @@ and `release/v0.4.0`, are retained for audit without repurposing them.
    any production activation. Run postpublication immutable public smoke
    and record exact hashes, source, tag, workflow and host evidence.
 
+## Distribution and tag authority
+
+OQ-007, FR-018 and SR-011 remain open for any alternative distribution implementation. Bind the trusted repository and publisher identity to the exact version, commit, controlled dependencies and authenticated integrity reference. Retain the current signed release path and refusal of unsigned or tampered sources. Installation requires explicit owner authorization. Automatic installation and production use of test trust are prohibited. The retained engineering controls do not add an own-signing requirement to the functional MVP.
+
+Ruleset #25436613 restricts creation, update and deletion of `v*` tags with no bypass actors. An owner-controlled creation path preserving immutability is **NOT VERIFIED**. Before any release, the owner must verify a least-privilege route for the exact tag and commit, authorize it separately, and verify the immutable result before dispatch. Do not trial a real tag or relax protection. Publication is **NO-GO**. Request explicit owner carry-over of unresolved distribution implementation and tag authority as blocked release-specific obligations at P4. Preserve the historical v0.4.0 release and its eight assets.
+
 ## Correctness and trust rules
 
-- **Release-branch lab tests are preliminary.** They cannot certify the
-  final signed artifact produced after promotion to `main`. Apply the
-  release policy's actual stage gates to their intended phase, not to a
-  superficially similar prior SHA.
+- **Preliminary host trials** provide evidence for their exact input only. Genuine signed-candidate acceptance remains a separate release gate.
 - **Version-specific trust.** The reviewed `scripts/draft_release_gate.py`
   accepts only the v0.6.0 clean-first profile and refuses prior installed
   versions. Genuine owner-signed candidate and postpublication evidence
   remain required under #76 and #88. Future versions require separate
   review of their compatibility policy, source identity and signatures.
-- **Hotfixes.** Create a small reviewed hotfix PR directly to `main`
-  only when justified and explicitly authorized; then propagate the
-  accepted fix to each affected active `integration/*` and
-  `release/*` branch through PRs, accounting for already-applied
-  patches to avoid duplicates.
+- **Hotfixes.** Route a focused hotfix PR from current main to main. Changes to historical refs require individual owner authorization.
 - **No implicit protected operations.** Feature implementation,
   documentation, branch creation and test planning are not permission
   to merge into a protected branch, change GitHub rulesets, tag,

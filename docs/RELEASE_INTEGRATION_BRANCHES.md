@@ -1,5 +1,7 @@
 # Release integration lanes — historical v0.5.0 and next-public v0.6.0
 
+**Historical record.** The dated proposals and instructions below describe earlier version lanes. Current development targets protected `main`. Preserve the existing queue on `integration/v0.7.0` only. Follow [current PR governance](PR_REVIEW_GOVERNANCE.md#transitional-governance) for authorization and live checks.
+
 **Status (2026-10-26):** PR #158 is merged into protected `main`
 (`9e213d7beb6534181e3ff418a890c5fdf2db2017`), and the reviewed
 CI backports #170 and #171 are merged into protected `integration/v0.5.0`

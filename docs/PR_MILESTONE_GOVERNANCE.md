@@ -1,8 +1,10 @@
 # Pull request milestone governance
 
+Group work by its approved objective. Use SemVer for delivered versions. Preserve existing version milestones and issue assignments. Creating a milestone or migrating existing scope requires a separate owner decision. Assess each outstanding PR, including Dependabot, individually before any disposition.
+
 Tracking: [#145](https://github.com/teixemf/repocache/issues/145).
 
-Every PR should be assigned to the **release milestone of its primary deliverable**, not necessarily the milestone of every upstream dependency it mentions. The milestone indicates intended delivery, **not** acceptance, test completion or merge eligibility.
+Every PR should be assigned to the **objective milestone of its primary deliverable**, not necessarily the milestone of every upstream dependency it mentions. The milestone indicates intended delivery, **not** acceptance, test completion or merge eligibility.
 
 ## Authoring and manual triage
 

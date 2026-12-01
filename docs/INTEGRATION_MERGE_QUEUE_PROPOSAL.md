@@ -1,5 +1,7 @@
 # Native integration Merge Queue — observed configuration and operating limits
 
+**Historical record.** The dated proposals and instructions below describe earlier version lanes. Current development targets protected `main`. Preserve the existing queue on `integration/v0.7.0` only. Follow [current PR governance](PR_REVIEW_GOVERNANCE.md#transitional-governance) for authorization and live checks.
+
 **Observed 2026-11-09:** live ruleset [#26753319](https://github.com/repocache-project/repocache/rules/26753319) is **active** for the exact `integration/v0.6.0` and `integration/v0.7.0` branches, alongside the existing strict integration protections. Three `merge_group` workflow runs on 2026-11-07 completed successfully (runs #42365689658, #42365689650 and #42365689685 on `8c43d6b1fefd101f46ffb8a199ceff2c82f7c957`). Negative-path rejection, full queue admission provenance and any separately required pilot acceptance remain **NOT VERIFIED** without further specific evidence. This observed configuration is not permission to change a ruleset, admit an unaccepted PR or claim release readiness.
 
 ## Supported lanes and current evidence (2026-11-04)
