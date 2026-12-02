@@ -50,7 +50,7 @@ def test_write_denial_restores_after_success(tmp_path):
 
 
 def test_fixture_is_not_genuine_signed_metadata():
-    assert READ_ONLY_APT_PATH == "/apt/dists/trixie/Packages.gz"
+    assert READ_ONLY_APT_PATH == "/apt/pool/main/r/write-probe_1_all.deb"
     assert READ_ONLY_APT_BYTES.startswith(b"DISPOSABLE-")
 
 

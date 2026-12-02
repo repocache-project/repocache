@@ -47,8 +47,8 @@ MAX_FILL_ATTEMPTS = 128
 APT_ID = "debian-trixie-main"
 DNF_ID = "almalinux-baseos"
 WARM = (
-    (APT_ID, "/apt/dists/trixie/InRelease", "dists/trixie/InRelease"),
-    (DNF_ID, "/dnf/repodata/repomd.xml", "repodata/repomd.xml"),
+    (APT_ID, "/apt/pool/main/r/warm_1_all.deb", "pool/main/r/warm_1_all.deb"),
+    (DNF_ID, "/dnf/Packages/w/warm-1-1.noarch.rpm", "Packages/w/warm-1-1.noarch.rpm"),
 )
 COLD = (
     (APT_ID, "/apt/pool/main/r/repocache-fixture.deb",
@@ -155,8 +155,8 @@ def render_test_config(
             or fragment["authorizes_nginx_activation"] is not False):
         raise AssertionError("FIXTURE_PIN_REMAP_UNVERIFIED")
     locations = fragment["server_location_fragment"].replace(
-        "    proxy_cache_valid 200 60s;",
-        "    proxy_cache_valid 200 60s;\n"
+        "    proxy_cache_lock on;",
+        "    proxy_cache_lock on;\n"
         "    add_header X-RepoCache-Smoke $upstream_cache_status always;",
     )
     temp_dirs = ("client_body", "proxy", "fastcgi", "uwsgi", "scgi")

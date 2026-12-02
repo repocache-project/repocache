@@ -181,8 +181,8 @@ def exercise_owned_runtime() -> None:
             upstream = candidate["http_fragment"].replace("server 8.8.8.8:443;", f"server 127.0.0.1:{origin};")
             assert candidate["server_fragment"].count(_FIXED_LOG) == 2
             locations = candidate["server_fragment"].replace(_FIXED_LOG, str(log))
-            locations = locations.replace("    proxy_cache_valid 200 60s;",
-                                          "    proxy_cache_valid 200 60s;\n    add_header X-RepoCache-Smoke $upstream_cache_status always;")
+            locations = locations.replace("    proxy_cache_lock on;",
+                                          "    proxy_cache_lock on;\n    add_header X-RepoCache-Smoke $upstream_cache_status always;")
             for name in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"):
                 (root / name).mkdir(mode=0o700)
                 os.chown(root / name, worker.pw_uid, worker.pw_gid)
@@ -221,9 +221,9 @@ def exercise_owned_runtime() -> None:
                         time.sleep(0.05)
                 else:
                     raise AssertionError("NATIVE_OWNED_NGINX_NOT_READY")
-                pairs = [(ids[0], "/apt/dists/trixie/InRelease", "dists/trixie/InRelease"),
+                pairs = [(ids[0], "/apt/pool/main/r/warm_1_all.deb", "pool/main/r/warm_1_all.deb"),
                          (ids[0], "/apt/pool/main/r/repocache-fixture.deb", "pool/main/r/repocache-fixture.deb"),
-                         (ids[1], "/dnf/repodata/repomd.xml", "repodata/repomd.xml"),
+                         (ids[1], "/dnf/Packages/w/warm-1-1.noarch.rpm", "Packages/w/warm-1-1.noarch.rpm"),
                          (ids[1], "/dnf/Packages/r/repocache-fixture.rpm", "Packages/r/repocache-fixture.rpm")]
                 for repo, fixture, path in pairs:
                     for expected in ("MISS", "HIT"):

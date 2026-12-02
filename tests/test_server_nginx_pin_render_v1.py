@@ -165,10 +165,15 @@ def test_packaged_nginx_accepts_fragments_without_activation(tmp_path):
         pytest.skip("packaged CA bundle unavailable")
     doc = document()
     doc["deployment"]["paths"]["cache_root"] = str(tmp_path / "candidate_cache")
-    (tmp_path / "candidate_cache" / "debian-trixie-main").mkdir(
+    repository_id = "r" * 48
+    doc["repositories"][0]["id"] = repository_id
+    (tmp_path / "candidate_cache" / repository_id).mkdir(
         parents=True, mode=0o700,
     )
-    candidate = render(doc=doc, ca=native_ca)
+    candidate = render_pinned_upstream_fragments(
+        doc, repository_id=repository_id, candidate_pins_by_host=IPS,
+        ca_bundle_path=native_ca,
+    )
     conf = tmp_path / "nginx.conf"
     conf.write_text(
         f"pid {tmp_path / 'nginx.pid'};\n"
@@ -248,13 +253,13 @@ def test_cache_zone_is_per_repository_and_sensitive_requests_bypass():
     assert "keys_zone=repocache_cache_debian_trixie_main:1m" in upstream
     assert "inactive=604800s max_size=10737418240" in upstream
     assert "proxy_cache repocache_cache_debian_trixie_main;" in location
-    assert "proxy_cache_valid 200 60s;" in location
+    assert "proxy_cache_valid" not in location
     assert "proxy_cache_methods GET HEAD;" in location
     assert "proxy_cache_lock on;" in location
-    assert 'proxy_cache_key "$scheme|$proxy_host|$request_uri";' in location
+    assert 'proxy_cache_key "r1|' in location
     for field in ("$http_authorization", "$http_cookie"):
-        assert field in location
-    assert "proxy_cache_use_stale" not in location
+        assert field in upstream
+    assert "proxy_cache_use_stale off;" in location
     assert "proxy_ignore_headers Cache-Control" not in location
     assert candidate["authorizes_nginx_activation"] is False
 
@@ -275,3 +280,22 @@ def test_cache_inheritance_resolves_each_local_override():
     second = render(doc=doc)["http_upstream_fragment"]
     assert "inactive=900s max_size=4096" in second
     assert first != second
+
+def test_cache_namespace_tracks_origin_layout_and_trust():
+    def key(doc):
+        return next(line for line in render(doc=doc)["server_location_fragment"].splitlines()
+                    if "proxy_cache_key" in line)
+    doc = document()
+    original = key(doc)
+    doc["repositories"][0]["upstream"]["base_url"] = "https://MIRROR.EXAMPLE.INVALID:443/debian/"
+    assert key(doc) == original
+    for change in (
+        {"upstream": {"base_url": "https://mirror.example.invalid/new/",
+                      "allowed_hosts": [HOST]}},
+        {"layout": {**doc["repositories"][0]["layout"], "suites": ["next"]}},
+        {"layout": {**doc["repositories"][0]["layout"],
+                    "release_key_refs": ["file:/etc/repocache/keys/rotated.gpg"]}},
+    ):
+        modified = copy.deepcopy(doc)
+        modified["repositories"][0].update(change)
+        assert key(modified) != original

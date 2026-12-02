@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -39,15 +40,56 @@ from repocache.server_derived_catalog_candidate_v1 import (
 )
 
 
-# A previously unrequested, disposable metadata-shaped object, not signed
-# APT metadata or native package-manager acceptance evidence.
-READ_ONLY_APT_PATH = "/apt/dists/trixie/Packages.gz"
-READ_ONLY_APT_BYTES = b"DISPOSABLE-APT-INDEX-CACHE-WRITE-DENIAL\n"
+# A previously unrequested, disposable package-shaped object for the
+# write-denial exercise. Signed package tests use the separate native fixture.
+READ_ONLY_APT_PATH = "/apt/pool/main/r/write-probe_1_all.deb"
+READ_ONLY_APT_BYTES = b"DISPOSABLE-APT-PACKAGE-CACHE-WRITE-DENIAL\n"
 BYPASS_READY_APT_PATH = "/apt/dists/trixie/BypassReadiness"
-RECOVERY_READY_APT_PATH = "/apt/dists/trixie/RecoveryReadiness"
+RECOVERY_READY_APT_PATH = "/apt/pool/main/r/ready_1_all.deb"
 READY_APT_BYTES = b"DISPOSABLE-APT-ROUTE-READINESS\n"
 HELD_DNF_PATH = "/dnf/repodata/held-transfer"
 HELD_DNF_BYTES = b"NONROOT-NGINX-INFLIGHT-TRANSFER-SURVIVES-WITHDRAWAL\n"
+
+
+# Different response policies on otherwise package-shaped public paths.
+POLICY_RESPONSES = {
+    "private": ("Cache-Control", "private, no-store"),
+    "nocache": ("Cache-Control", "no-cache"),
+    "stale": ("Cache-Control", "public, max-age=1, stale-if-error=3600"),
+    "cookie": ("Set-Cookie", "session=fixture"),
+    "varies": ("Vary", "Accept-Language"),
+    "aged": ("Age", "90"),
+    "expired": ("Expires", "Sat, 01 Jan 2000 00:00:00 GMT"),
+    "old-date": ("Date", "Sat, 01 Jan 2000 00:00:00 GMT"),
+    "accel-ttl": ("X-Accel-Expires", "3600"),
+}
+POLICY_PREFIX = "/apt/pool/main/r/"
+
+
+def verify_cache_eligibility(base, context, counts):
+    route = base + "debian-trixie-main/"
+    for name in (*POLICY_RESPONSES, "no-policy"):
+        path = POLICY_PREFIX + name + ".deb"
+        first, second = [request(route + path.removeprefix("/apt/"), context)
+                         for _ in range(2)]
+        require(first[:3] == second[:3] == (200, b"policy fixture", "MISS")
+                and counts[path] == 2, "response not stored: " + name)
+    for path in ("dists/trixie/InRelease", "dists/trixie/Release.gpg", "accel"):
+        for _ in range(2):
+            require(request(route + path, context)[:3] ==
+                    (200, FIXTURES["/apt/" + path][1], "BYPASS"),
+                    "unclassified or mutable response goes upstream")
+    package = "pool/main/r/repocache-fixture.deb"
+    payload = FIXTURES["/apt/" + package][1]
+    for field in ({"Authorization": "0"}, {"Cookie": "0"},
+                  {"Cache-Control": "no-cache"}, {"Accept-Language": "pt"},
+                  {"Accept": "text/plain"}, {"If-None-Match": '"test"'}):
+        require(request(route + package, context, headers=field)[:3] ==
+                (200, payload, "BYPASS"), "request variant bypasses warm package")
+    partial = request(route + package, context, headers={"Range": "bytes=0-2"})
+    require(partial[:3] == (206, payload[:3], "BYPASS")
+            and request(route + package, context)[:3] == (200, payload, "HIT"),
+            "range receives only requested bytes and preserves full warm package")
 
 
 @contextmanager
@@ -166,25 +208,43 @@ def trusted_fixture_origin(counts, lock, held_entered=None, held_release=None):
             else:
                 item = (("application/octet-stream", probes[path])
                         if path in probes else FIXTURES.get(path))
+            policy_name = path.removeprefix(POLICY_PREFIX).removesuffix(".deb")
+            policy_fixture = (path == POLICY_PREFIX + policy_name + ".deb"
+                              and policy_name in (*POLICY_RESPONSES, "no-policy"))
+            if policy_fixture:
+                item = ("application/octet-stream", b"policy fixture")
             if item is None:
                 self.send_error(404)
                 return
             mimetype, body = item
-            if path == "/apt/dists/trixie/Release.gpg":
+            if path == "/apt/pool/main/r/auth_1_all.deb":
                 credential = self.headers.get("Authorization")
                 cookie = self.headers.get("Cookie")
                 if credential:
                     body = b"PRIVATE-AUTH:" + credential.encode("ascii")
                 elif cookie:
                     body = b"PRIVATE-COOKIE:" + cookie.encode("ascii")
-            self.send_response(200)
+            is_range = self.headers.get("Range") == "bytes=0-2"
+            if policy_fixture and policy_name == "old-date":
+                self.send_response_only(200)
+            else:
+                self.send_response(206 if is_range else 200)
+            if is_range:
+                self.send_header("Content-Range", f"bytes 0-2/{len(body)}")
+                body = body[:3]
             self.send_header("Content-Type", mimetype)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header(
-                "Cache-Control",
-                "private, no-store" if path == HELD_DNF_PATH
-                else "public, max-age=600",
-            )
+            policy_header = POLICY_RESPONSES.get(policy_name) if policy_fixture else None
+            if policy_header:
+                self.send_header(*policy_header)
+            if not (policy_fixture and (not policy_header or policy_header[0] == "Cache-Control")):
+                self.send_header(
+                    "Cache-Control",
+                    "private, no-store" if path == HELD_DNF_PATH
+                    else "public, max-age=600" if policy_fixture else "public",
+                )
+            if not policy_fixture:
+                self.send_header("Expires", formatdate(time.time() + 600, usegmt=True))
             if path == "/apt/accel":
                 self.send_header("X-Accel-Redirect", "/__repocache_canary")
             self.end_headers()
@@ -261,8 +321,8 @@ def main() -> None:
             "local fixture remaps exact two approved-renderer server lines",
         )
         locations = fragment["server_location_fragment"].replace(
-            "    proxy_cache_valid 200 60s;",
-            "    proxy_cache_valid 200 60s;\n"
+            "    proxy_cache_lock on;",
+            "    proxy_cache_lock on;\n"
             "    add_header X-RepoCache-Smoke $upstream_cache_status always;",
         )
         for name in (
@@ -379,11 +439,11 @@ def main() -> None:
                 raise AssertionError("generated-route TLS endpoint never ready")
             for repository, prefix, filenames in (
                 ("debian-trixie-main", "apt", (
-                    "dists/trixie/InRelease",
+                    "pool/main/r/warm_1_all.deb",
                     "pool/main/r/repocache-fixture.deb",
                 )),
                 ("almalinux-baseos", "dnf", (
-                    "repodata/repomd.xml",
+                    "Packages/w/warm-1-1.noarch.rpm",
                     "Packages/r/repocache-fixture.rpm",
                 )),
             ):
@@ -398,7 +458,7 @@ def main() -> None:
                         and second[:3] == (200, payload, "HIT")
                         and calls == 1,
                         "generated TLS-pinned " + prefix +
-                        " route caches exact signed-shape object with one fetch",
+                        " route caches exact package fixture with one fetch",
                     )
 
                     # APT/DNF metadata discovery may issue HEAD before GET.
@@ -417,6 +477,8 @@ def main() -> None:
                         "stock NGINX " + prefix + " HEAD/GET cache parity "
                         "retains exact body, length and one upstream GET",
                     )
+
+            verify_cache_eligibility(base, client_tls, counts)
 
             # The baseline cache-active route may close connections under
             # EACCES (observed on the first CI attempt). Do not claim that
@@ -447,8 +509,8 @@ def main() -> None:
                 "cache while preserving DNF cache and all pinned upstreams",
             )
             bypass_locations = bypass["server_location_fragment"].replace(
-                "    proxy_cache_valid 200 60s;",
-                "    proxy_cache_valid 200 60s;\n"
+                "    proxy_cache_lock on;",
+                "    proxy_cache_lock on;\n"
                 "    add_header X-RepoCache-Smoke $upstream_cache_status always;",
             )
             normal_config = config.read_text(encoding="utf-8")
@@ -485,7 +547,7 @@ def main() -> None:
             require(True, "old cache-enabled NGINX worker generation has drained")
 
             apt_cache = root / "cache" / "debian-trixie-main"
-            probe_url = base + "debian-trixie-main/dists/trixie/Packages.gz"
+            probe_url = base + "debian-trixie-main/pool/main/r/write-probe_1_all.deb"
             with lock:
                 before_denial = counts[READ_ONLY_APT_PATH]
             with deny_cache_directory_writes(apt_cache):
@@ -496,7 +558,7 @@ def main() -> None:
                 bypass_first = request(probe_url, client_tls)
                 bypass_second = request(probe_url, client_tls)
                 dnf_still_cached = request(
-                    base + "almalinux-baseos/repodata/repomd.xml",
+                    base + "almalinux-baseos/Packages/w/warm-1-1.noarch.rpm",
                     client_tls,
                 )
                 with lock:
@@ -506,7 +568,7 @@ def main() -> None:
                     and bypass_second[:3] == (200, READ_ONLY_APT_BYTES, "")
                     and bypass_calls == before_denial + 2
                     and dnf_still_cached[:3] == (
-                        200, FIXTURES["/dnf/repodata/repomd.xml"][1], "HIT"
+                        200, FIXTURES["/dnf/Packages/w/warm-1-1.noarch.rpm"][1], "HIT"
                     )
                     and process.poll() is None,
                     "validated cache-off candidate serves uncached APT upstream "
@@ -523,7 +585,7 @@ def main() -> None:
             run(nginx, "-s", "reload", "-e", str(root / "normal-restore.log"),
                 "-p", str(root), "-c", str(config))
             restored_ready_url = (
-                base + "debian-trixie-main/dists/trixie/RecoveryReadiness"
+                base + "debian-trixie-main/pool/main/r/ready_1_all.deb"
             )
             normal_live = False
             for _ in range(100):
@@ -576,7 +638,7 @@ def main() -> None:
                 and all(sni == HOST for sni in observed_sni),
                 "production renderer sends approved HTTPS upstream SNI",
             )
-            private = base + "debian-trixie-main/dists/trixie/Release.gpg"
+            private = base + "debian-trixie-main/pool/main/r/auth_1_all.deb"
             one = request(private, client_tls,
                           headers={"Authorization": "Bearer first"})
             two = request(private, client_tls,
@@ -589,7 +651,7 @@ def main() -> None:
                 one[:3] == (200, b"PRIVATE-AUTH:Bearer first", "BYPASS")
                 and two[:3] == (200, b"PRIVATE-AUTH:Bearer second", "BYPASS")
                 and public[:3] == (
-                    200, FIXTURES["/apt/dists/trixie/Release.gpg"][1], "MISS"
+                    200, FIXTURES["/apt/pool/main/r/auth_1_all.deb"][1], "MISS"
                 ) and hit[2] == "HIT"
                 and cookie[:3] == (
                     200, b"PRIVATE-COOKIE:session=private", "BYPASS"
@@ -650,12 +712,12 @@ def main() -> None:
             # Explicitly recheck the already-cached object while the
             # malformed candidate is on disk. No reload was attempted.
             stable = request(
-                base + "debian-trixie-main/dists/trixie/InRelease",
+                base + "debian-trixie-main/pool/main/r/warm_1_all.deb",
                 client_tls,
             )
             require(
                 stable[:3] == (
-                    200, FIXTURES["/apt/dists/trixie/InRelease"][1], "HIT",
+                    200, FIXTURES["/apt/pool/main/r/warm_1_all.deb"][1], "HIT",
                 ) and process.poll() is None,
                 "rejected candidate leaves actual running service/cache usable",
             )
@@ -699,11 +761,11 @@ def main() -> None:
                 "real NGINX master accepted staged route after validated reload",
             )
             cached_during_reload = request(
-                base + "debian-trixie-main/dists/trixie/InRelease", client_tls,
+                base + "debian-trixie-main/pool/main/r/warm_1_all.deb", client_tls,
             )
             require(
                 cached_during_reload[:3] == (
-                    200, FIXTURES["/apt/dists/trixie/InRelease"][1], "HIT",
+                    200, FIXTURES["/apt/pool/main/r/warm_1_all.deb"][1], "HIT",
                 ),
                 "TLS/cache remained usable after actual successful reload",
             )
@@ -728,13 +790,13 @@ def main() -> None:
                 "real rollback reload restores original route exposure",
             )
             stable_after_rollback = request(
-                base + "debian-trixie-main/dists/trixie/InRelease", client_tls,
+                base + "debian-trixie-main/pool/main/r/warm_1_all.deb", client_tls,
             )
             with lock:
-                origin_requests = counts["/apt/dists/trixie/InRelease"]
+                origin_requests = counts["/apt/pool/main/r/warm_1_all.deb"]
             require(
                 stable_after_rollback[:3] == (
-                    200, FIXTURES["/apt/dists/trixie/InRelease"][1], "HIT",
+                    200, FIXTURES["/apt/pool/main/r/warm_1_all.deb"][1], "HIT",
                 ) and origin_requests == 1
                 and config.read_bytes() == original_conf
                 and process.poll() is None,
@@ -745,8 +807,8 @@ def main() -> None:
             # route without deleting retained cache objects or interrupting
             # independent APT access. This is a disposable, nonroot fixture:
             # a production state/catalog transaction is NOT implemented here.
-            dnf_url = base + "almalinux-baseos/repodata/repomd.xml"
-            apt_url = base + "debian-trixie-main/dists/trixie/InRelease"
+            dnf_url = base + "almalinux-baseos/Packages/w/warm-1-1.noarch.rpm"
+            apt_url = base + "debian-trixie-main/pool/main/r/warm_1_all.deb"
             retained_root = root / "cache" / "almalinux-baseos"
             def retained_snapshot():
                 return {
@@ -760,7 +822,7 @@ def main() -> None:
             require(
                 bool(retained_before)
                 and request(dnf_url, client_tls)[:3] ==
-                    (200, FIXTURES["/dnf/repodata/repomd.xml"][1], "HIT"),
+                    (200, FIXTURES["/dnf/Packages/w/warm-1-1.noarch.rpm"][1], "HIT"),
                 "native DNF cache holds real on-disk objects before removal",
             )
             removal_plan = plan_batch_repository_removals(
@@ -796,8 +858,8 @@ def main() -> None:
                 f"server 127.0.0.1:{origin_port};",
             )
             withdrawn_locations = withdrawal["server_location_fragment"].replace(
-                "    proxy_cache_valid 200 60s;",
-                "    proxy_cache_valid 200 60s;\n"
+                "    proxy_cache_lock on;",
+                "    proxy_cache_lock on;\n"
                 "    add_header X-RepoCache-Smoke $upstream_cache_status always;",
             )
             normal_text = original_conf.decode("utf-8")
@@ -899,7 +961,7 @@ def main() -> None:
             require(
                 refused[0] == 404
                 and continued[:3] == (
-                    200, FIXTURES["/apt/dists/trixie/InRelease"][1], "HIT",
+                    200, FIXTURES["/apt/pool/main/r/warm_1_all.deb"][1], "HIT",
                 ) and retained_snapshot() == retained_before
                 and process.poll() is None,
                 "real NGINX route removal returns 404; APT stays HIT and "
@@ -920,11 +982,11 @@ def main() -> None:
             readded_second = request(dnf_url, client_tls)
             require(
                 readded_first[:2] == (
-                    200, FIXTURES["/dnf/repodata/repomd.xml"][1],
+                    200, FIXTURES["/dnf/Packages/w/warm-1-1.noarch.rpm"][1],
                 ) and readded_second[:3] == (
-                    200, FIXTURES["/dnf/repodata/repomd.xml"][1], "HIT",
+                    200, FIXTURES["/dnf/Packages/w/warm-1-1.noarch.rpm"][1], "HIT",
                 ) and request(apt_url, client_tls)[:3] == (
-                    200, FIXTURES["/apt/dists/trixie/InRelease"][1], "HIT",
+                    200, FIXTURES["/apt/pool/main/r/warm_1_all.deb"][1], "HIT",
                 ) and config.read_bytes() == original_conf
                 and process.poll() is None,
                 "re-add restores verified DNF bytes/HIT and unchanged APT "
@@ -1012,8 +1074,8 @@ def main() -> None:
                 f"server 127.0.0.1:{origin_port};",
             )
             added_locations = added_fragment["server_location_fragment"].replace(
-                "    proxy_cache_valid 200 60s;",
-                "    proxy_cache_valid 200 60s;\n"
+                "    proxy_cache_lock on;",
+                "    proxy_cache_lock on;\n"
                 "    add_header X-RepoCache-Smoke $upstream_cache_status always;",
             )
             require(
@@ -1081,23 +1143,23 @@ def main() -> None:
             run(nginx, "-s", "reload", "-e", str(root / "added-reload.log"),
                 "-p", str(root), "-c", str(config))
             await_worker_generation_drained(process, old_add_workers)
-            dynamic_url = base + auto_id + "/dists/trixie/InRelease"
+            dynamic_url = base + auto_id + "/pool/main/r/warm_1_all.deb"
             with lock:
-                before_dynamic_origin = counts["/apt/dists/trixie/InRelease"]
+                before_dynamic_origin = counts["/apt/pool/main/r/warm_1_all.deb"]
             dynamic_first = request(dynamic_url, client_tls)
             dynamic_second = request(dynamic_url, client_tls)
             with lock:
-                after_dynamic_origin = counts["/apt/dists/trixie/InRelease"]
+                after_dynamic_origin = counts["/apt/pool/main/r/warm_1_all.deb"]
             require(
                 dynamic_first[:3] == (
-                    200, FIXTURES["/apt/dists/trixie/InRelease"][1], "MISS"
+                    200, FIXTURES["/apt/pool/main/r/warm_1_all.deb"][1], "MISS"
                 ) and dynamic_second[:3] == (
-                    200, FIXTURES["/apt/dists/trixie/InRelease"][1], "HIT"
+                    200, FIXTURES["/apt/pool/main/r/warm_1_all.deb"][1], "HIT"
                 ) and after_dynamic_origin == before_dynamic_origin + 1
                 and request(apt_url, client_tls)[:3] == (
-                    200, FIXTURES["/apt/dists/trixie/InRelease"][1], "HIT"
+                    200, FIXTURES["/apt/pool/main/r/warm_1_all.deb"][1], "HIT"
                 ) and request(dnf_url, client_tls)[:3] == (
-                    200, FIXTURES["/dnf/repodata/repomd.xml"][1], "HIT"
+                    200, FIXTURES["/dnf/Packages/w/warm-1-1.noarch.rpm"][1], "HIT"
                 ) and process.poll() is None,
                 "real NGINX adds an unknown APT route with isolated MISS/HIT "
                 "while existing APT and DNF remain cached",
@@ -1132,9 +1194,9 @@ def main() -> None:
                 request(dynamic_url, client_tls)[0] == 404
                 and dynamic_cache_snapshot() == dynamic_bytes
                 and request(apt_url, client_tls)[:3] == (
-                    200, FIXTURES["/apt/dists/trixie/InRelease"][1], "HIT"
+                    200, FIXTURES["/apt/pool/main/r/warm_1_all.deb"][1], "HIT"
                 ) and request(dnf_url, client_tls)[:3] == (
-                    200, FIXTURES["/dnf/repodata/repomd.xml"][1], "HIT"
+                    200, FIXTURES["/dnf/Packages/w/warm-1-1.noarch.rpm"][1], "HIT"
                 ) and process.poll() is None
                 and config.read_bytes() == original_conf,
                 "dynamic remove withdraws real TLS route, retains all cache "
@@ -1208,8 +1270,8 @@ def main() -> None:
                 f"server 127.0.0.1:{origin_port};",
             )
             dnf_locations = dnf_render["server_location_fragment"].replace(
-                "    proxy_cache_valid 200 60s;",
-                "    proxy_cache_valid 200 60s;\n"
+                "    proxy_cache_lock on;",
+                "    proxy_cache_lock on;\n"
                 "    add_header X-RepoCache-Smoke $upstream_cache_status always;",
             )
             dnf_live_text = normal_text.replace(
@@ -1257,23 +1319,23 @@ def main() -> None:
             run(nginx, "-s", "reload", "-e", str(root / "dnf-added-reload.log"),
                 "-p", str(root), "-c", str(config))
             await_worker_generation_drained(process, old_dnf_workers)
-            dynamic_dnf_url = base + dnf_id + "/repodata/repomd.xml"
+            dynamic_dnf_url = base + dnf_id + "/Packages/w/warm-1-1.noarch.rpm"
             with lock:
-                before_new_dnf = counts["/dnf/repodata/repomd.xml"]
+                before_new_dnf = counts["/dnf/Packages/w/warm-1-1.noarch.rpm"]
             dnf_first = request(dynamic_dnf_url, client_tls)
             dnf_second = request(dynamic_dnf_url, client_tls)
             with lock:
-                after_new_dnf = counts["/dnf/repodata/repomd.xml"]
+                after_new_dnf = counts["/dnf/Packages/w/warm-1-1.noarch.rpm"]
             require(
                 dnf_first[:3] == (
-                    200, FIXTURES["/dnf/repodata/repomd.xml"][1], "MISS"
+                    200, FIXTURES["/dnf/Packages/w/warm-1-1.noarch.rpm"][1], "MISS"
                 ) and dnf_second[:3] == (
-                    200, FIXTURES["/dnf/repodata/repomd.xml"][1], "HIT"
+                    200, FIXTURES["/dnf/Packages/w/warm-1-1.noarch.rpm"][1], "HIT"
                 ) and after_new_dnf == before_new_dnf + 1
                 and request(apt_url, client_tls)[:3] == (
-                    200, FIXTURES["/apt/dists/trixie/InRelease"][1], "HIT"
+                    200, FIXTURES["/apt/pool/main/r/warm_1_all.deb"][1], "HIT"
                 ) and request(dnf_url, client_tls)[:3] == (
-                    200, FIXTURES["/dnf/repodata/repomd.xml"][1], "HIT"
+                    200, FIXTURES["/dnf/Packages/w/warm-1-1.noarch.rpm"][1], "HIT"
                 ) and process.poll() is None,
                 "new DNF repository has isolated real MISS/HIT with no "
                 "interruption to existing APT/DNF cache",
@@ -1307,9 +1369,9 @@ def main() -> None:
                 request(dynamic_dnf_url, client_tls)[0] == 404
                 and dynamic_dnf_bytes() == dnf_retained
                 and request(apt_url, client_tls)[:3] == (
-                    200, FIXTURES["/apt/dists/trixie/InRelease"][1], "HIT"
+                    200, FIXTURES["/apt/pool/main/r/warm_1_all.deb"][1], "HIT"
                 ) and request(dnf_url, client_tls)[:3] == (
-                    200, FIXTURES["/dnf/repodata/repomd.xml"][1], "HIT"
+                    200, FIXTURES["/dnf/Packages/w/warm-1-1.noarch.rpm"][1], "HIT"
                 ) and process.poll() is None
                 and config.read_bytes() == original_conf,
                 "DNF dynamic withdrawal preserves bytes/inodes, original "

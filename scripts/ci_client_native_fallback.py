@@ -21,6 +21,7 @@ import ssl
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 
@@ -42,7 +43,7 @@ class _GracefulTLSServer(http.server.ThreadingHTTPServer):
 
 class HTTPBackend:
     def __init__(self, files: Path, *, certificate: Path | None = None,
-                 key: Path | None = None):
+                 key: Path | None = None, public_lifetime: int | None = None):
         self.mode = "healthy"
         self.hits: list[str] = []
         self.responses: list[tuple[str, str, int]] = []
@@ -72,6 +73,13 @@ class HTTPBackend:
             def send_response(handler, code, message=None):
                 super().send_response(code, message)
                 self.responses.append((handler.command, handler.path, code))
+
+            def end_headers(handler):
+                if public_lifetime is not None:
+                    handler.send_header("Cache-Control", "public")
+                    handler.send_header("Expires", email.utils.formatdate(
+                        time.time() + public_lifetime, usegmt=True))
+                super().end_headers()
 
             def do_GET(handler):
                 handler._respond("GET")

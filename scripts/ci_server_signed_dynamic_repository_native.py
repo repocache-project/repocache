@@ -138,8 +138,8 @@ def nginx_config(base: Path, rid: str, pins: dict, doc: dict, *,
     if marker in test_upstream:
         raise RuntimeError("UNSAFE_FIXTURE_REMAP")
     locations = rendered["server_location_fragment"].replace(
-        "    proxy_cache_valid 200 60s;",
-        "    proxy_cache_valid 200 60s;\n"
+        "    proxy_cache_lock on;",
+        "    proxy_cache_lock on;\n"
         "    add_header X-RepoCache-Smoke $upstream_cache_status always;",
     )
     route_count = locations.count(f"location ^~ /__repocache/repos/{rid}/")
@@ -304,6 +304,7 @@ def exercise(kind: str) -> None:
         self_signed(shutil.which("openssl"), front_cert, front_key, "localhost")
         backend = native.HTTPBackend(
             base / "www", certificate=origin_cert, key=origin_key,
+            public_lifetime=60,
         )
         origin_port = backend.server.server_port
         frontend_port = free_port()
@@ -349,7 +350,7 @@ def exercise(kind: str) -> None:
             second = request(route_url + metadata, context)
             signed_metadata_bytes = original.read_bytes()
             if (first[:2] != (200, signed_metadata_bytes)
-                    or second[:3] != (200, signed_metadata_bytes, "HIT")
+                    or second[:3] != (200, signed_metadata_bytes, "BYPASS")
                     or not any(metadata in url for url in backend.hits)):
                 raise AssertionError("DYNAMIC_METADATA_CACHE_INTEGRITY_UNVERIFIED")
             package_path = (
@@ -487,7 +488,7 @@ def exercise(kind: str) -> None:
             restored = request(route_url + metadata, context)
             repeat = request(route_url + metadata, context)
             if (restored[:2] != (200, signed_metadata_bytes)
-                    or repeat[:3] != (200, signed_metadata_bytes, "HIT")):
+                    or repeat[:3] != (200, signed_metadata_bytes, "BYPASS")):
                 raise AssertionError("REENABLED_SIGNED_CACHE_NOT_USABLE")
             if kind == "apt":
                 verified_lists = base / "apt-reenabled-lists"
@@ -512,12 +513,12 @@ def exercise(kind: str) -> None:
             print("PASS: native " + kind.upper() +
                   " fresh signed metadata REFUSED after live route withdrawal, "
                   "no upstream escape or cache deletion, then signed metadata "
-                  "ACCEPTED and cache HIT after private route restoration")
+                  "ACCEPTED after private route restoration")
 
             print("PASS: " + kind.upper() +
                   " configuration-only repository + stock NGINX HTTPS cache, "
                   "real native signed metadata, package hash/signature, "
-                  "metadata and artifact HIT with identical bytes; signed "
+                  "fresh metadata and artifact HIT with identical bytes; signed "
                   "metadata tampering refused on a fresh cache-off path")
             print("NOT VERIFIED: real publisher signatures, installed "
                   "root/systemd/SELinux, protected lifecycle activation, "
