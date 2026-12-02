@@ -165,10 +165,15 @@ def test_packaged_nginx_accepts_fragments_without_activation(tmp_path):
         pytest.skip("packaged CA bundle unavailable")
     doc = document()
     doc["deployment"]["paths"]["cache_root"] = str(tmp_path / "candidate_cache")
-    (tmp_path / "candidate_cache" / "debian-trixie-main").mkdir(
+    repository_id = "r" * 48
+    doc["repositories"][0]["id"] = repository_id
+    (tmp_path / "candidate_cache" / repository_id).mkdir(
         parents=True, mode=0o700,
     )
-    candidate = render(doc=doc, ca=native_ca)
+    candidate = render_pinned_upstream_fragments(
+        doc, repository_id=repository_id, candidate_pins_by_host=IPS,
+        ca_bundle_path=native_ca,
+    )
     conf = tmp_path / "nginx.conf"
     conf.write_text(
         f"pid {tmp_path / 'nginx.pid'};\n"

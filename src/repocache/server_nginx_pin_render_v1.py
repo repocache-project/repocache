@@ -141,7 +141,9 @@ def render_pinned_upstream_fragments(
     else:
         payload = rf"(?:Packages/(?:{segment}/)*)?{segment}\.rpm"
         index = r"repodata/[0-9a-f]{64}-(?:primary|filelists|other)\.xml\.(?:gz|xz|zst)"
-    suffix = repository_id.replace("-", "_")
+    # Stock 64-byte variable hash buckets also need space for bookkeeping.
+    # A full automatic or 48-character ID does not fit after the prefix.
+    suffix = hashlib.sha256(repository_id.encode("ascii")).hexdigest()[:32]
     bypass = "$rc_bypass_" + suffix
     no_store = "$rc_no_store_" + suffix
     # Only ordinary unconditional requests participate. Any supplied value
