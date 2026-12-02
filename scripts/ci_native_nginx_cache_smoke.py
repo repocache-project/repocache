@@ -31,6 +31,9 @@ from repocache.server_nginx_repository_bundle_v1 import (
 ROOT = Path(__file__).resolve().parents[1]
 HOST = "mirror.example.invalid"
 FIXTURES = {
+    "/apt/pool/main/r/warm_1_all.deb": ("application/octet-stream", b"warm DEB"),
+    "/dnf/Packages/w/warm-1-1.noarch.rpm": ("application/octet-stream", b"warm RPM"),
+    "/apt/pool/main/r/auth_1_all.deb": ("application/octet-stream", b"public DEB"),
     "/apt/dists/trixie/InRelease": (
         "application/octet-stream", b"APT-INRELEASE-DISPOSABLE-PAYLOAD\n"
     ),

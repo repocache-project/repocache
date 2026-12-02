@@ -8,12 +8,14 @@ ownership gates have passed. No hostname-based runtime resolution.
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
+import json
 import re
 from typing import Any
 from urllib.parse import urlsplit
 
-from repocache.server_install_v1 import ID, _path, validate_install_document
+from repocache.server_install_v1 import ID, _layout_identity, _path, validate_install_document
 from repocache.server_upstream_address_preflight_v1 import (
     inspect_upstream_address_snapshot,
 )
@@ -129,6 +131,72 @@ def render_pinned_upstream_fragments(
         upstream.append(f"    server {numeric}:{port};")
     upstream.append("}")
 
+    # Match the raw request target so query strings, escapes and normalized
+    # aliases cannot acquire a cache entry. Mutable release manifests and
+    # indexes always go upstream, including while the origin is unavailable.
+    segment = r"[A-Za-z0-9][A-Za-z0-9._+~-]*"
+    if repo["kind"] == "apt":
+        payload = rf"pool/(?:{segment}/)+{segment}\.deb"
+        index = rf"dists/(?:{segment}/)+by-hash/SHA256/[0-9a-f]{{64}}"
+    else:
+        payload = rf"(?:Packages/(?:{segment}/)*)?{segment}\.rpm"
+        index = r"repodata/[0-9a-f]{64}-(?:primary|filelists|other)\.xml\.(?:gz|xz|zst)"
+    suffix = repository_id.replace("-", "_")
+    bypass = "$rc_bypass_" + suffix
+    no_store = "$rc_no_store_" + suffix
+    # Only ordinary unconditional requests participate. Any supplied value
+    # (including the literal "0") in one of these fields forces pass-through.
+    conditional = (
+        "authorization", "cookie", "range", "if_range", "cache_control",
+        "pragma", "if_modified_since", "if_unmodified_since", "if_match",
+        "if_none_match", "accept_language", "content_length", "transfer_encoding",
+    )
+    request_fields = "".join("$http_" + header for header in conditional)
+    upstream.extend([
+        f'map "$request_uri|$http_accept|$http_accept_encoding|{request_fields}" {bypass} {{',
+        "    default 1;",
+        f'    "~^{route}(?:{payload}|{index})[|](?:[*]/[*])?[|](?:identity)?[|]$" 0;',
+        "}",
+    ])
+    # Require explicit public freshness. The narrow response allowlist
+    # excludes stale extensions, partial/variant responses and control
+    # headers, while stock NGINX still applies its own cache rules.
+    exclusions = (
+        "vary", "set_cookie", "content_range", "content_encoding", "age",
+        "x_accel_expires", "pragma", "www_authenticate",
+    )
+    response_fields = "".join("$upstream_http_" + field for field in exclusions)
+    # NGINX 1.26 measures max-age from receipt. Admit relative freshness
+    # only when Date equals the current UTC second and no Age was supplied.
+    # In a non-UTC worker the relative form conservatively passes through.
+    response = (f"$upstream_status|$upstream_http_cache_control|{response_fields}|$upstream_http_expires"
+                "|$upstream_http_date|$time_local")
+    fresh_date = (r"[A-Za-z]{3}, ([0-9]{2}) ([A-Za-z]{3}) ([0-9]{4}) "
+                  r"([0-9]{2}:[0-9]{2}:[0-9]{2}) GMT[|]\1/\2/\3:\4 [+]0000")
+    # Cache-Control public plus a single absolute Expires is also safe:
+    # NGINX parses the timestamp and rejects missing, invalid or past dates.
+    http_date = r"[A-Za-z]{3}, [0-9]{2} [A-Za-z]{3} [0-9]{4} [0-9:]{8} GMT"
+    upstream.extend([
+        f'map "{response}" {no_store} {{',
+        "    default 1;",
+        f'    "~*^200[|]public[|][|]{http_date}[|]{http_date}[|][^|]+$" 0;',
+        f'    "~*^200[|]public, *max-age=[1-9][0-9]{{0,7}}[|][|][|]{fresh_date}$" 0;',
+        "}",
+    ])
+    identity = [repository_id, repo["kind"], hostname, port, upstream_url.path,
+                _layout_identity(repo["kind"], repo["layout"]),
+                sorted(h.lower() for h in repo["upstream"]["allowed_hosts"]),
+                ca_bundle_path, [str(ip) for ip in addresses]]
+    namespace = hashlib.sha256(json.dumps(
+        identity, sort_keys=True, separators=(",", ":"),
+    ).encode("ascii")).hexdigest()
+    # Limit what the public origin can vary on. Conditional/range requests
+    # retain their native headers even when NGINX cache handling is enabled.
+    forwarded = (
+        "Accept", "Accept-Encoding", "Accept-Language", "Authorization", "Cookie",
+        "Cache-Control", "Pragma", "Range", "If-Range", "If-Modified-Since",
+        "If-Unmodified-Since", "If-Match", "If-None-Match", "User-Agent",
+    )
     location = [
         f"location ^~ {route} {{",
         "    limit_except GET HEAD { deny all; }",
@@ -136,10 +204,13 @@ def render_pinned_upstream_fragments(
         "    proxy_cache_methods GET HEAD;",
         "    proxy_cache_lock on;",
         "    proxy_buffering on;",
-        "    proxy_cache_valid 200 60s;",
-        '    proxy_cache_key "$scheme|$proxy_host|$request_uri";',
-        "    proxy_cache_bypass $http_authorization $http_cookie;",
-        "    proxy_no_cache $http_authorization $http_cookie;",
+        f'    proxy_cache_key "r1|{namespace}|$request_uri|$http_accept|$http_accept_encoding|$http_user_agent";',
+        f"    proxy_cache_bypass {bypass};",
+        f"    proxy_no_cache {bypass} {no_store};",
+        "    proxy_cache_use_stale off;",
+        "    proxy_pass_request_headers off;",
+        *[f"    proxy_set_header {header} $http_{header.lower().replace('-', '_')};"
+          for header in forwarded],
         f"    proxy_pass https://{group}{upstream_url.path};",
         f"    proxy_set_header Host {host_header};",
         f"    proxy_ssl_name {hostname};",

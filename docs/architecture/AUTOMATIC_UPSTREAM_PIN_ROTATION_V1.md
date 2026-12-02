@@ -89,3 +89,29 @@ all pin changes with a fixed, redacted error; it never falls back to an
 unchecked hostname, alters the old pins, reloads NGINX or publishes a
 catalog. The future privileged scheduler and its cumulative cycle budget
 remain separate requirements; no automatic running timer is installed.
+
+### Public cache eligibility in the candidate renderer
+
+Mutable release, signature and index URLs go to the pinned origin on every
+request. The supported cacheable subset consists of plain APT pool packages,
+SHA-256 by-hash indexes, RPM packages and selected SHA-256-named compressed
+repodata indexes. The original request target must match the layout. Encoded
+targets and queries pass through. The native client still verifies repository
+metadata and package hashes or signatures.
+
+The stock NGINX maps require a complete 200 response with explicit public
+freshness. They accept public with an absolute Expires, or a single positive
+max-age when the origin Date matches the UTC worker clock to the second.
+NGINX 1.26 measures relative lifetimes from receipt. Older Date, upstream
+Age, missing freshness, private/no-store, Set-Cookie, Vary, content encoding
+and partial representations stay out of storage. This narrow profile can
+reduce hits on public CDNs. Requests with credentials, validators, ranges or
+cache directives bypass both cache lookup and storage. Public routes forward
+only the enumerated native request headers. HEAD retains stock GET parity.
+
+The key binds the repository ID, canonical origin/port/path, layout and key
+references, allowed hosts, pinned address set, upstream CA path and request
+representation. A changed identity starts cold. No cache payload is deleted.
+In-place replacement of trust material at the same path requires a trusted
+lifecycle transition before activation. The existing per-ID storage paths
+and their aggregate capacity remain a separate installation constraint.
