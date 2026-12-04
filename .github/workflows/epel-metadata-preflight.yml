@@ -1,0 +1,106 @@
+name: RepoCache isolated EPEL metadata preflight
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: epel-metadata-preflight
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    if: ${{ github.repository == 'repocache-project/repocache' && toJSON(github.event.repository.private) == 'false' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.run_attempt == '1' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Verify isolation and probe two official EPEL metadata paths
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          fail() {
+            printf 'preflight_error=%s\n' "$1"
+            exit 1
+          }
+
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux &&
+             "$RUNNER_ARCH" == X64 && "$(uname -m)" == x86_64 ]] || fail unexpected-runner
+          grep -qx 'ID=ubuntu' /etc/os-release &&
+            grep -qx 'VERSION_ID="24.04"' /etc/os-release || fail unexpected-host-os
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_RUN_ID" =~ ^[0-9]+$ &&
+             "$GITHUB_RUN_ATTEMPT" == 1 ]] || fail invalid-run-identity
+          printf 'runner=github-hosted-linux-x64-ubuntu-24.04 head=%s run=%s attempt=%s\n' \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+
+          # Avoid accidentally testing a direct container route when the host
+          # requires an explicitly configured proxy. Preserve provider egress.
+          for proxy in HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy; do
+            [[ -z "${!proxy:-}" ]] || fail explicit-runner-proxy-requires-review
+          done
+
+          image='docker.io/library/almalinux@sha256:c2c2bc66b35d7c160d5f36a2fdb101a14f1ef826fe484bc71ad2a913ce8fdc03'
+          config='sha256:17ccb15f7d6a42cc4108d0dd614b665905eaaaaeaff77d1e188f62f71c30037a'
+          container="repocache-epel-preflight-${GITHUB_RUN_ID}"
+          cleanup() {
+            timeout --kill-after=3s 10s docker rm -f "$container" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          timeout --kill-after=5s 240s docker pull --platform linux/amd64 "$image" \
+            >/dev/null 2>&1 || fail image-pull
+          actual=$(timeout --kill-after=3s 15s docker image inspect \
+            --format '{{.Os}}/{{.Architecture}} {{.Id}}' "$image" 2>/dev/null) ||
+            fail image-inspect
+          [[ "$actual" == "linux/amd64 $config" ]] || fail image-identity
+          printf 'image=%s config=%s\n' "$image" "$config"
+
+          # Only fixed markers and numeric curl fields leave the container.
+          timeout --kill-after=5s 100s docker run --rm --name "$container" \
+            --pull=never --platform linux/amd64 --network bridge \
+            --user 65534:65534 --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --pids-limit 64 --memory 256m --cpus 1 \
+            --entrypoint /bin/bash -i "$image" --noprofile --norc -se 2>/dev/null <<'CONTAINER' || fail container-or-metadata-preflight
+          set -euo pipefail
+
+          if [[ "$(id -u)" != 65534 || "$(uname -m)" != x86_64 ]] ||
+             ! grep -qx 'ID="almalinux"' /etc/os-release ||
+             ! grep -qx 'VERSION_ID="10.3"' /etc/os-release ||
+             ! grep -qx 'PLATFORM_ID="platform:el10"' /etc/os-release ||
+             ! grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status ||
+             ! grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status ||
+             ! grep -Eq '^Seccomp:[[:space:]]+2$' /proc/self/status ||
+             ! awk '$5 == "/" && $6 ~ /(^|,)ro(,|$)/ {read_only=1} END {exit !read_only}' /proc/self/mountinfo; then
+            printf 'container_error=identity-or-isolation\n'
+            exit 1
+          fi
+          command -v curl >/dev/null || {
+            printf 'container_error=curl-unavailable\n'
+            exit 1
+          }
+          for proxy in HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy; do
+            if [[ -n "${!proxy:-}" ]]; then
+              printf 'container_error=explicit-proxy-requires-review\n'
+              exit 1
+            fi
+          done
+          printf 'container=almalinux-10.3-x86_64 uid=65534 root=ro capabilities=none nnp=1 seccomp=2\n'
+
+          probe() {
+            local label=$1 url=$2 status=0 metrics
+            metrics=$(curl --disable --head --silent --output /dev/null \
+              --proto '=https' --max-redirs 0 --retry 0 --connect-timeout 8 --max-time 15 \
+              --write-out '%{http_code} %{http_connect} %{ssl_verify_result}' "$url" 2>/dev/null) ||
+              status=$?
+            if [[ ! "$metrics" =~ ^([0-9]{3})[[:space:]]([0-9]{3})[[:space:]]([0-9]{1,6})$ ]]; then
+              printf 'probe=%s result=unavailable curl_exit=%s\n' "$label" "$status"
+              return 1
+            fi
+            printf 'probe=%s http=%s connect=%s tls_verify=%s curl_exit=%s\n' \
+              "$label" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "$status"
+            [[ "$status" == 0 && "${BASH_REMATCH[1]}" == 200 && "${BASH_REMATCH[3]}" == 0 ]]
+          }
+
+          result=0
+          probe epel-repomd 'https://dl.fedoraproject.org/pub/epel/10.3/Everything/x86_64/repodata/repomd.xml' || result=1
+          probe epel-metalink 'https://mirrors.fedoraproject.org/metalink?repo=epel-10.3&arch=x86_64' || result=1
+          exit "$result"
+          CONTAINER
