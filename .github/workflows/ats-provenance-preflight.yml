@@ -1,0 +1,92 @@
+name: ATS 10.2.1 EL10 source provenance preflight
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: ats-provenance-preflight
+  cancel-in-progress: false
+
+jobs:
+  provenance:
+    if: >-
+      ${{ github.repository == 'repocache-project/repocache'
+      && github.repository_id == '1425889415'
+      && toJSON(github.event.repository.private) == 'false'
+      && github.ref == 'refs/heads/main'
+      && github.event_name == 'workflow_dispatch'
+      && github.run_attempt == '1' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the exact protected workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Collect package and source provenance without executing packages
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          stop() {
+            printf 'ats_provenance=blocked gate=%s\n' "$2"
+            exit "$1"
+          }
+
+          [[ "${GITHUB_REPOSITORY:-}" == repocache-project/repocache &&
+             "${GITHUB_REPOSITORY_ID:-}" == 1425889415 &&
+             "${GITHUB_REF:-}" == refs/heads/main &&
+             "${GITHUB_EVENT_NAME:-}" == workflow_dispatch &&
+             "${GITHUB_RUN_ATTEMPT:-}" == 1 &&
+             "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ &&
+             "${GITHUB_RUN_ID:-}" =~ ^[0-9]{1,20}$ ]] || stop 10 event
+
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux &&
+             "$RUNNER_ARCH" == X64 && "$(uname -m)" == x86_64 ]] || stop 11 runner
+          grep -qx 'ID=ubuntu' /etc/os-release &&
+            grep -qx 'VERSION_ID="24.04"' /etc/os-release || stop 11 runner
+          [[ "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" == "$GITHUB_SHA" ]] ||
+            stop 11 checkout-identity
+          collector="$GITHUB_WORKSPACE/.github/scripts/ats-provenance-preflight.py"
+          [[ -f "$collector" && ! -L "$collector" ]] &&
+            git -C "$GITHUB_WORKSPACE" diff --quiet "$GITHUB_SHA" -- .github/scripts/ats-provenance-preflight.py ||
+            stop 11 checkout-collector
+
+          for proxy in HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy; do
+            [[ -z "${!proxy:-}" ]] || stop 12 unexpected-proxy
+          done
+
+          readonly image='docker.io/library/almalinux@sha256:c2c2bc66b35d7c160d5f36a2fdb101a14f1ef826fe484bc71ad2a913ce8fdc03'
+          readonly config='sha256:17ccb15f7d6a42cc4108d0dd614b665905eaaaaeaff77d1e188f62f71c30037a'
+          readonly container="ats-provenance-${GITHUB_RUN_ID}"
+          cleanup() {
+            timeout --kill-after=3s 10s docker rm -f "$container" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          timeout --kill-after=5s 240s docker pull --platform linux/amd64 "$image" \
+            >/dev/null 2>&1 || stop 13 image-pull
+          if ! actual=$(timeout --kill-after=3s 15s docker image inspect \
+            --format '{{.Os}}/{{.Architecture}} {{.Id}}' "$image" 2>/dev/null); then
+            stop 14 image-identity
+          fi
+          [[ "$actual" == "linux/amd64 $config" ]] || stop 14 image-identity
+
+          printf 'ats_provenance=started head=%s run=%s attempt=1 image=%s config=%s\n' \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$image" "$config"
+          status=0
+          timeout --kill-after=5s 540s docker run --rm --name "$container" \
+            --pull=never --platform linux/amd64 --network bridge \
+            --user 65534:65534 --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --pids-limit 64 --memory 384m --cpus 1 \
+            --tmpfs /scratch:rw,noexec,nosuid,nodev,size=192m,mode=0700,uid=65534,gid=65534 \
+            --entrypoint /usr/bin/python3 -i "$image" -I - < "$collector" 2>/dev/null || status=$?
+          case "$status" in
+            0) ;;
+            12|15|30|31|32|33|34|35|36|39) exit "$status" ;;
+            127) stop 30 python-or-entrypoint-unavailable ;;
+            *) stop 16 container-or-timeout ;;
+          esac
