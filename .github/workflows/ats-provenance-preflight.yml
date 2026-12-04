@@ -26,7 +26,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
           fetch-depth: 1
-      - name: Collect package and source provenance without executing packages
+      - name: Qualify the verifier, then collect package and source provenance
         shell: bash
         run: |
           set -euo pipefail
@@ -50,22 +50,27 @@ jobs:
             grep -qx 'VERSION_ID="24.04"' /etc/os-release || stop 11 runner
           [[ "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" == "$GITHUB_SHA" ]] ||
             stop 11 checkout-identity
-          collector="$GITHUB_WORKSPACE/.github/scripts/ats-provenance-preflight.py"
-          [[ -f "$collector" && ! -L "$collector" ]] &&
-            git -C "$GITHUB_WORKSPACE" diff --quiet "$GITHUB_SHA" -- .github/scripts/ats-provenance-preflight.py ||
-            stop 11 checkout-collector
+          source_dir="$GITHUB_WORKSPACE/.github/scripts"
+          for file in ats-provenance-preflight.py ats-verifier-qualification.py; do
+            [[ -f "$source_dir/$file" && ! -L "$source_dir/$file" ]] &&
+              git -C "$GITHUB_WORKSPACE" diff --quiet "$GITHUB_SHA" -- ".github/scripts/$file" ||
+              stop 11 checkout-collector
+          done
 
           for proxy in HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy; do
             [[ -z "${!proxy:-}" ]] || stop 12 unexpected-proxy
           done
 
-          readonly image='docker.io/library/almalinux@sha256:c2c2bc66b35d7c160d5f36a2fdb101a14f1ef826fe484bc71ad2a913ce8fdc03'
-          readonly config='sha256:17ccb15f7d6a42cc4108d0dd614b665905eaaaaeaff77d1e188f62f71c30037a'
+          readonly image='docker.io/almalinux/10-toolbox@sha256:44c96fc796bf37fc3e5532af167b046cac3b966461e49ec4425503ad1f792204'
+          readonly config='sha256:a268dfec3b2547e48aa52855187408a22b5977581b517c4a456e50c24a960811'
           readonly container="ats-provenance-${GITHUB_RUN_ID}"
+          collector=$(mktemp "$RUNNER_TEMP/ats-collector.XXXXXXXX") || stop 11 collector-buffer
           cleanup() {
+            rm -f -- "$collector"
             timeout --kill-after=3s 10s docker rm -f "$container" >/dev/null 2>&1 || true
           }
           trap cleanup EXIT
+          cat -- "$source_dir/ats-provenance-preflight.py" "$source_dir/ats-verifier-qualification.py" > "$collector"
 
           timeout --kill-after=5s 240s docker pull --platform linux/amd64 "$image" \
             >/dev/null 2>&1 || stop 13 image-pull
