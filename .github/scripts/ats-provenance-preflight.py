@@ -249,13 +249,86 @@ def output_stream(args, failure):
                 process.wait()
 
 
+class ZstdStream:
+    """Bounded single-frame decoder using the pinned image's native zstd library."""
+
+    def __init__(self, source):
+        import ctypes
+
+        class Buffer(ctypes.Structure):
+            _fields_ = [("address", ctypes.c_void_p), ("size", ctypes.c_size_t),
+                        ("position", ctypes.c_size_t)]
+
+        self.ctypes = ctypes
+        self.buffer = Buffer
+        self.source = source
+        self.lib = ctypes.CDLL("/usr/lib64/libzstd.so.1")
+        signatures = {
+            "ZSTD_versionNumber": ([], ctypes.c_uint),
+            "ZSTD_createDStream": ([], ctypes.c_void_p),
+            "ZSTD_freeDStream": ([ctypes.c_void_p], ctypes.c_size_t),
+            "ZSTD_initDStream": ([ctypes.c_void_p], ctypes.c_size_t),
+            "ZSTD_isError": ([ctypes.c_size_t], ctypes.c_uint),
+            "ZSTD_DCtx_setParameter": ([ctypes.c_void_p, ctypes.c_int, ctypes.c_int], ctypes.c_size_t),
+            "ZSTD_decompressStream": ([ctypes.c_void_p, ctypes.POINTER(Buffer),
+                                       ctypes.POINTER(Buffer)], ctypes.c_size_t),
+        }
+        for name, (arguments, result) in signatures.items():
+            call = getattr(self.lib, name)
+            call.argtypes = arguments
+            call.restype = result
+        self.session = self.lib.ZSTD_createDStream()
+        require(self.session, 32, "zstd-allocation")
+        try:
+            self.check(self.lib.ZSTD_initDStream(self.session))
+            # ZSTD_d_windowLogMax is parameter 100 in zstd.h. Limit to 128 MiB.
+            self.check(self.lib.ZSTD_DCtx_setParameter(self.session, 100, 27))
+        except BaseException:
+            self.close()
+            raise
+        self.input = Buffer()
+        self.input_bytes = None
+        self.done = False
+
+    def check(self, code):
+        require(not self.lib.ZSTD_isError(code), 32, "zstd-decompression")
+        return code
+
+    def close(self):
+        self.lib.ZSTD_freeDStream(self.session)
+
+    def read(self, size):
+        if self.done or size == 0:
+            return b""
+        require(0 < size <= CHUNK, 32, "zstd-read-bound")
+        out = self.ctypes.create_string_buffer(size)
+        output = self.buffer(self.ctypes.addressof(out), size, 0)
+        while output.position == 0:
+            if self.input.position == self.input.size:
+                block = self.source.read(CHUNK)
+                self.input_bytes = self.ctypes.create_string_buffer(block)
+                self.input = self.buffer(self.ctypes.addressof(self.input_bytes), len(block), 0)
+            initial = self.input.position
+            code = self.check(self.lib.ZSTD_decompressStream(
+                self.session, self.ctypes.byref(output), self.ctypes.byref(self.input)))
+            if code == 0:
+                require(self.input.position == self.input.size and not self.source.read(1),
+                        32, "zstd-trailing-frame-or-bytes")
+                self.done = True
+                break
+            require(output.position or self.input.position > initial, 32, "zstd-truncated-frame")
+        return out.raw[:output.position]
+
+
 @contextmanager
 def primary_stream(path, suffix):
     if suffix == "zst":
-        require(os.access("/usr/bin/zstd", os.X_OK), 30, "zstd-missing")
-        args = ["/usr/bin/zstd", "--decompress", "--stdout", "--quiet", "-M128MB", str(path)]
-        with output_stream(args, (32, "primary-decompression")) as stream:
-            yield stream
+        with path.open("rb") as source:
+            stream = ZstdStream(source)
+            try:
+                yield stream
+            finally:
+                stream.close()
     else:
         with gzip.open(path, "rb") as stream:
             yield stream
@@ -339,35 +412,62 @@ def command(args, gate, reason, limit=64 * 1024):
         return out.decode("utf-8", errors="strict")
 
 
+def native_tool_inventory():
+    expected = {
+        "/usr/bin/python3": "python3 3.12.16-2.el10_3 x86_64 AlmaLinux",
+        "/usr/bin/rpm": "rpm 4.19.1.1-29.el10_3.alma.1 x86_64 AlmaLinux",
+        "/usr/bin/rpmkeys": "rpm 4.19.1.1-29.el10_3.alma.1 x86_64 AlmaLinux",
+        "/usr/bin/rpm2cpio": "rpm 4.19.1.1-29.el10_3.alma.1 x86_64 AlmaLinux",
+        "/usr/bin/gpg": "gnupg2 2.4.5-5.el10 x86_64 AlmaLinux",
+        "/usr/bin/gpg-agent": "gnupg2 2.4.5-5.el10 x86_64 AlmaLinux",
+        "/usr/bin/gpgconf": "gnupg2 2.4.5-5.el10 x86_64 AlmaLinux",
+        "/usr/lib64/libzstd.so.1": "libzstd 1.5.5-9.el10 x86_64 AlmaLinux",
+    }
+    versions = {"/usr/bin/python3": "Python 3.12.16", "/usr/bin/rpm": "RPM version 4.19.1.1",
+                "/usr/bin/rpmkeys": "RPM version 4.19.1.1", "/usr/bin/gpg": "gpg (GnuPG) 2.4.5"}
+    inventory = {}
+    rpm = "/usr/bin/rpm"
+    for path, owner in expected.items():
+        name = path.rsplit("/", 1)[-1]
+        access = os.R_OK if path.startswith("/usr/lib64") else os.X_OK
+        if not os.access(path, access):
+            inventory[name] = "missing-or-inaccessible"
+            continue
+        if not os.access(rpm, os.X_OK):
+            inventory[name] = "owner-unverified-rpm-unavailable"
+            continue
+        try:
+            actual = command([rpm, "-qf", "--qf", "%{NAME} %{VERSION}-%{RELEASE} %{ARCH} %{VENDOR}\n",
+                              "--", path], 30, "tool-owner").strip()
+            require(actual == owner, 30, "package-identity")
+            if path in versions:
+                actual_version = command([path, "--version"], 30, "tool-version").splitlines()
+                require(actual_version and actual_version[0] == versions[path], 30, "tool-version")
+            inventory[name] = {"owner": owner, "version": versions.get(path)}
+        except (Blocked, OSError, UnicodeError, subprocess.SubprocessError) as error:
+            inventory[name] = error.reason if isinstance(error, Blocked) else "tool-probe-failed"
+    return inventory
+
+
 def tool_versions():
-    tools = {}
-    for tool in ("rpm", "rpmkeys", "gpg", "rpm2cpio"):
-        require(os.access(f"/usr/bin/{tool}", os.X_OK), 30, f"{tool}-missing")
-    for tool, expr in (("rpm", r"RPM version 4\.19\.1\.1"), ("rpmkeys", r"RPM version 4\.19\.1\.1"),
-                       ("gpg", r"gpg \(GnuPG\) 2\.[0-9]+\.[0-9]+")):
-        version = command([f"/usr/bin/{tool}", "--version"], 30, "tool-version").splitlines()[0]
-        require(re.fullmatch(expr, version), 30, f"{tool}-version")
-        tools[tool] = version
-    # Bind rpm2cpio to the RPM package installed in the verified base.
-    owner = command(["/usr/bin/rpm", "-qf", "--qf", "%{NAME} %{VERSION}\n",
-                     "/usr/bin/rpm2cpio"], 30, "rpm2cpio-package")
-    require(re.fullmatch(r"rpm(?:-build)? 4\.19\.1\.1\n", owner), 30, "rpm2cpio-package-version")
-    emit("tools", **tools)
+    inventory = native_tool_inventory()
+    emit("tools", inventory=inventory)
+    require(all(isinstance(value, dict) for value in inventory.values()), 30, "tool-inventory")
 
 
 def gpg_base(home):
-    return ["/usr/bin/gpg", "--no-options", "--batch", "--homedir", str(home)]
+    return ["/usr/bin/gpg", "--no-options", "--batch", "--no-auto-key-retrieve", "--homedir", str(home)]
 
 
-def verify_key_listing(listing, now):
+def verify_key_listing(listing, now, fingerprint=EPEL_KEY):
     rows = [line.split(":") for line in listing.splitlines() if line]
     pub = [row for row in rows if row[0] == "pub"]
     fingerprints = [row for row in rows if row[0] == "fpr"]
     require(len(pub) == 1 and len(fingerprints) == 1 and all(r[0] != "sub" for r in rows),
             33, "key-count")
     row = pub[0]
-    require(len(row) > 11 and len(fingerprints[0]) > 9 and fingerprints[0][9] == EPEL_KEY and
-            row[2:5] == ["4096", "1", EPEL_KEY[-16:]] and row[1] not in {"r", "e", "d", "i"} and
+    require(len(row) > 11 and len(fingerprints[0]) > 9 and fingerprints[0][9] == fingerprint and
+            row[2:5] == ["4096", "1", fingerprint[-16:]] and row[1] not in {"r", "e", "d", "i"} and
             "s" in row[11] and "D" not in row[11], 33, "key-identity-or-usage")
     created = number(row[5], 2**40, 33)
     expires = number(row[6], 2**40, 33) if row[6] else None
@@ -396,18 +496,28 @@ def rpmkeys(rpmdb):
     return ["/usr/bin/rpmkeys", "--dbpath", str(rpmdb), "--define", "_keyring rpmdb"]
 
 
-def verify_rpm_status(report, filename):
+def verify_rpm_status(report, filename, fingerprint=EPEL_KEY):
     lines = report.strip().splitlines()
     require(lines and lines[0] == filename + ":", 34, "rpm-report-shape")
     checks = [line.strip() for line in lines[1:]]
     require(checks and all(line.endswith(": OK") for line in checks), 34, "rpm-verification")
     valid_signatures = [
         line for line in checks if re.fullmatch(
-            rf"Header V4 RSA/SHA(?:256|384|512) Signature, key ID (?:{EPEL_KEY[-16:].lower()}|{KEY_ID}): OK", line)
+            rf"Header V4 RSA/SHA(?:256|384|512) Signature, key ID (?:{fingerprint[-16:].lower()}|{fingerprint[-8:].lower()}): OK", line)
     ]
     require(len(valid_signatures) == 1 and checks.count("Header SHA256 digest: OK") == 1 and
             checks.count("Payload SHA256 digest: OK") == 1, 34, "positive-signature-and-digests-required")
 
+
+
+def verify_detached_status(status, fingerprint=EPEL_KEY):
+    records = [line.split() for line in status.splitlines()]
+    valid = [r for r in records if r[:2] == ["[GNUPG:]", "VALIDSIG"]]
+    denied = {"BADSIG", "ERRSIG", "REVKEYSIG", "EXPKEYSIG", "EXPSIG", "KEYEXPIRED", "NO_PUBKEY"}
+    require(len(valid) == 1 and len(valid[0]) > 9 and valid[0][2] == fingerprint and
+            valid[0][9] in {"8", "9", "10"} and
+            not any(len(r) > 1 and r[1] in denied for r in records),
+            32, "metadata-signature-status")
 
 def metadata_mode(network, gpg, work, url, repomd):
     # EPEL EL10 publishes package-signing policy; authenticate any detached metadata
@@ -423,13 +533,7 @@ def metadata_mode(network, gpg, work, url, repomd):
     try:
         status = command([*gpg, "--status-fd", "1", "--verify", str(sigfile), str(datafile)],
                          32, "metadata-signature")
-        records = [line.split() for line in status.splitlines()]
-        valid = [r for r in records if r[:2] == ["[GNUPG:]", "VALIDSIG"]]
-        denied = {"BADSIG", "ERRSIG", "REVKEYSIG", "EXPKEYSIG", "EXPSIG", "KEYEXPIRED", "NO_PUBKEY"}
-        require(len(valid) == 1 and len(valid[0]) > 9 and valid[0][2] == EPEL_KEY and
-                valid[0][9] in {"8", "9", "10"} and
-                not any(len(r) > 1 and r[1] in denied for r in records),
-                32, "metadata-signature-status")
+        verify_detached_status(status)
     finally:
         sigfile.unlink()
         datafile.unlink()
@@ -826,7 +930,7 @@ def isolation():
 
 def main():
     work = isolation()
-    tool_versions()
+    qualify_verifier(work)
     network = Transport()
     gpg, rpmdb = key_setup(network, work)
     binary, binary_header = acquire_package(network, work, BINARY, gpg, rpmdb)
@@ -836,16 +940,3 @@ def main():
     commit = gather_build(network, {BINARY.arch: binary_header, SOURCE.arch: source_header})
     complete_source(network, work, source, commit)
     emit("collected", requests=network.count, next_gate="independent-source-config-review")
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except Blocked as error:
-        print(json.dumps({"ats_provenance": "blocked", "code": error.gate, "reason": error.reason}),
-              flush=True)
-        raise SystemExit(error.gate) from None
-    except (OSError, EOFError, ValueError, UnicodeError, ET.ParseError, tarfile.TarError,
-            subprocess.SubprocessError):
-        print('{"ats_provenance":"blocked","code":39,"reason":"invalid-data-or-tool-failure"}', flush=True)
-        raise SystemExit(39) from None
