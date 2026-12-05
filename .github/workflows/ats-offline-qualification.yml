@@ -1,0 +1,31 @@
+name: ATS offline native-tool qualification
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: ats-offline-qualification
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    if: >-
+      ${{ github.repository == 'repocache-project/repocache'
+      && github.repository_id == '1425889415'
+      && toJSON(github.event.repository.private) == 'false'
+      && github.ref == 'refs/heads/main'
+      && github.ref_protected
+      && github.event_name == 'workflow_dispatch'
+      && github.run_attempt == '1' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the exact workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Qualify native tools without repository access
+        run: /usr/bin/python3 -I -S .github/scripts/ats-offline-host.py
