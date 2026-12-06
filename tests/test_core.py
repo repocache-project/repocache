@@ -55,7 +55,7 @@ def test_metrics_compute_real_hit_rate_and_reject_outside_interval(tmp_path):
 def test_missing_or_corrupt_telemetry_is_not_invented(tmp_path):
     missing = metrics(Settings(metrics_log=tmp_path / "missing"))
     assert not missing["available"]
-    assert missing["requests"] == 0 and missing["hit_rate"] is None
+    assert missing["requests"] is None and missing["hit_rate"] is None
     broken = tmp_path / "broken.json"
     broken.write_text("not valid json\n")
     result = metrics(Settings(metrics_log=broken))

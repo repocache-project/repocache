@@ -56,20 +56,33 @@ provisioning implementation. Existing logging stays untouched by this PR.
 
 ## Output semantics
 
-The `--json` output retains the existing machine-readable keys and adds:
+The JSON keys are the same in `metrics show`, legacy `metrics` and the
+`metrics` object in `system status` and legacy `status`. Consumers of these
+fields must handle the following nullable counts. CLI text and the TUI display
+unavailable values as `N/A`.
 
-- `bypass`: number of observed cache BYPASS responses.
-- `coverage`: one of `unavailable`, `no_observations`, `invalid`,
-  `sampled`, `partial`, or `truncated`.
+| Field | Reported value |
+| --- | --- |
+| `requests` | Number of valid timestamped requests in the selected sample and route, or `null` when none were observed. |
+| `hit`, `miss`, `bypass` | Counts among requests with recognized cache statuses, or `null` when no cache status was observed. A measured zero means that outcome did not occur among the recognized statuses. |
+| `errors_5xx` | Count among requests with valid HTTP statuses, or `null` when no HTTP status was observed. A measured zero means none of those statuses was 5xx. |
 
-The `coverage` label is a data-quality signal **not a proof that all
-requests in the requested period were captured**. `sampled` still means the
-active logfile and up to seven numbered uncompressed rotations were sampled (8 MiB each); older or compressed history can be missing.
-`truncated` means the initial portion of the current logfile was omitted;
-`partial` means malformed records were ignored; `invalid` means no
-valid records were found among malformed lines. Missing/unreadable/symlink
-sources are unavailable. No-observation windows report unavailable HIT-rate,
-bytes and duration rather than estimated values.
+`available` means at least one valid request was observed. Each optional
+measurement can still be unavailable. `cache_observed`, `statuses_observed`
+and `bytes_observed` count records with valid measurements. These fields
+and diagnostics such as `ignored_records` and `history_files_read` can report
+zero. Bins in a populated request series count requests in the same bounded
+sample and can report zero, while a window with no valid requests has an
+empty series.
+
+`coverage` describes the bounded sample. `unavailable` includes missing or
+symlinked active logs and invalid route filters. `no_observations` means no
+valid matching requests were seen in the selected window. `invalid` means
+malformed records were found without any valid observations. `sampled` means
+valid observations exist. `partial` reflects malformed records or incomplete
+rotation reads, and `truncated` reflects a byte limit. Counts, including
+measured zeros, apply only to the sample and applicable observed fields.
+Even `sampled` coverage leaves open the possibility of missing history.
 
 HTTP status and byte counts are sampled from integer values or decimal
 strings. Fractional values and booleans do not contribute to those

@@ -412,8 +412,8 @@ def metrics(settings: Settings, hours: int = 24, repo: Optional[str] = None,
     now = now.astimezone(timezone.utc)
     cutoff = now - timedelta(hours=hours)
     base = {"hours": hours, "repo": repo, "source": str(settings.metrics_log),
-            "available": False, "requests": 0, "hit": 0, "miss": 0, "bypass": 0,
-            "cache_observed": 0, "hit_rate": None, "errors_5xx": 0,
+            "available": False, "requests": None, "hit": None, "miss": None, "bypass": None,
+            "cache_observed": 0, "hit_rate": None, "errors_5xx": None,
             "bytes_sent": None, "bytes_observed": 0, "statuses_observed": 0,
             "avg_request_ms": None, "series": [], "series_unit": "day" if hours > 24 else "hour",
             "first_seen": None, "last_seen": None, "truncated": False,
@@ -440,6 +440,7 @@ def metrics(settings: Settings, hours: int = 24, repo: Optional[str] = None,
     daily: Counter = Counter()
     durations: List[float] = []
     bytes_total = 0
+    errors_5xx = 0
     for line in lines:
         try:
             record = json.loads(line)
@@ -466,7 +467,6 @@ def metrics(settings: Settings, hours: int = 24, repo: Optional[str] = None,
                 if path is None or not path.startswith(prefix):
                     continue
         times.append(stamp)
-        base["requests"] += 1
         hour = stamp.replace(minute=0, second=0, microsecond=0).isoformat()
         hourly[hour] += 1
         day = stamp.replace(hour=0, minute=0, second=0, microsecond=0).date().isoformat()
@@ -477,7 +477,7 @@ def metrics(settings: Settings, hours: int = 24, repo: Optional[str] = None,
         if code is not None and 100 <= code <= 599:
             base["statuses_observed"] += 1
             if code >= 500:
-                base["errors_5xx"] += 1
+                errors_5xx += 1
         cache = str(_first(record, "upstream_cache_status", "cache_status", "cache") or "").upper()
         if cache in {"HIT", "MISS", "BYPASS", "EXPIRED", "STALE", "UPDATING", "REVALIDATED"}:
             base["cache_observed"] += 1
@@ -493,15 +493,17 @@ def metrics(settings: Settings, hours: int = 24, repo: Optional[str] = None,
             durations.append(duration)
     if times:
         base["available"] = True
+        base["requests"] = len(times)
         base["first_seen"] = min(times).isoformat()
         base["last_seen"] = max(times).isoformat()
         base["bytes_sent"] = bytes_total if base["bytes_observed"] else None
-        base["errors_5xx"] = base["errors_5xx"] if base["statuses_observed"] else None
-        base["hit"] = statuses["HIT"]
-        base["miss"] = statuses["MISS"]
-        base["bypass"] = statuses["BYPASS"]
+        if base["statuses_observed"]:
+            base["errors_5xx"] = errors_5xx
         if base["cache_observed"]:
-            base["hit_rate"] = round(100 * base["hit"] / base["cache_observed"], 1)
+            base["hit"] = statuses["HIT"]
+            base["miss"] = statuses["MISS"]
+            base["bypass"] = statuses["BYPASS"]
+            base["hit_rate"] = round(100 * statuses["HIT"] / base["cache_observed"], 1)
         if durations:
             base["avg_request_ms"] = round(1000 * sum(durations) / len(durations), 1)
         if hours > 24 and hours % 24 == 0:

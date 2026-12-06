@@ -32,7 +32,7 @@ def test_server_help_and_machine_readable_update(monkeypatch):
 
 def test_unavailable_metrics_are_not_invented(tmp_path):
     sample = metrics(Settings(metrics_log=tmp_path / "does-not-exist"))
-    assert not sample["available"] and sample["requests"] == 0
+    assert not sample["available"] and sample["requests"] is None
 
 
 def test_public_runtime_has_no_private_lan_domain_names():
