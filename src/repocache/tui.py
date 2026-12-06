@@ -227,12 +227,16 @@ class RepoCacheApp(App):
         disk = data["disk"]
         status = data["service"]
         pct = m["hit_rate"]
+        requests, hit, miss, bypass, errors = (
+            str(value) if value is not None else "N/A"
+            for value in (m["requests"], m["hit"], m["miss"], m.get("bypass"), m["errors_5xx"])
+        )
         self.query_one("#kpi-nginx", Static).update(safe_markup(
             f"[dim]NGINX SERVICE[/dim]\n[bold {'green' if status == 'active' else 'yellow'}]{escape(status.upper())}[/]\n[dim]systemd[/dim]"))
         self.query_one("#kpi-hit", Static).update(safe_markup(
             f"[dim]CACHE HIT · {self.period_labels[self.period_index]}[/dim]\n[bold cyan]{pct if pct is not None else 'N/A'}{'%' if pct is not None else ''}[/]\n[dim]requests with cache_status[/dim]"))
         self.query_one("#kpi-requests", Static).update(safe_markup(
-            f"[dim]REQUESTS · SAMPLE[/dim]\n[bold #75bfff]{m['requests'] if m['available'] else 'N/A'}[/]\n[dim]log NDJSON[/dim]"))
+            f"[dim]REQUESTS · SAMPLE[/dim]\n[bold #75bfff]{requests}[/]\n[dim]log NDJSON[/dim]"))
         self.query_one("#kpi-repos", Static).update(safe_markup(
             f"[dim]REPOSITORIES[/dim]\n[bold #65e2c3]{len(data['repos']) if data['nginx_config_readable'] else 'N/A'}[/]\n[dim]locations proxy_pass[/dim]"))
         if disk["ok"]:
@@ -243,8 +247,8 @@ class RepoCacheApp(App):
             info = "[yellow]Disk unavailable[/yellow]\n" + escape(str(disk.get("reason", "")))
         self.query_one("#disk", Static).update(safe_markup(info))
         cache_info = (f"[bold cyan]CACHE STATISTICS[/bold cyan]\n"
-                      f"HIT: {m['hit']}  |  MISS: {m['miss']}  |  BYPASS: {m.get('bypass', 0)}\n"
-                      f"HTTP 5xx: {m['errors_5xx'] if m['available'] else 'N/A'}\n"
+                      f"HIT: {hit}  |  MISS: {miss}  |  BYPASS: {bypass}\n"
+                      f"HTTP 5xx: {errors}\n"
                       f"[dim]Other cache statuses are included in the HIT-rate denominator[/dim]")
         self.query_one("#cache", Static).update(safe_markup(cache_info))
         series = [float(x["requests"]) for x in m["series"]] if m["available"] else None
@@ -258,10 +262,10 @@ class RepoCacheApp(App):
         self.query_one("#requests-title", Static).update(title)
         self.query_one("#metric-title", Static).update(title)
         metric_info = (f"[bold cyan]METRICS · Last {self.period_labels[self.period_index]} · {escape(scope)}[/]\n"
-                       f"Requests (sample): {m['requests'] if m['available'] else 'N/A'}    "
+                       f"Requests (sample): {requests}    "
                        f"HIT rate: {str(m['hit_rate']) + '%' if m['hit_rate'] is not None else 'N/A'}\n"
-                       f"HIT: {m['hit']}    MISS: {m['miss']}    BYPASS: {m.get('bypass', 0)}\n"
-                       f"5xx: {m['errors_5xx'] if m['errors_5xx'] is not None else 'N/A'}    "
+                       f"HIT: {hit}    MISS: {miss}    BYPASS: {bypass}\n"
+                       f"5xx: {errors}    "
                        f"Bytes served*: {human_bytes(m['bytes_sent']) if m['available'] else 'N/A'}\n"
                        f"Average duration*: {str(m['avg_request_ms']) + ' ms' if m['avg_request_ms'] is not None else 'N/A'}\n"
                        "[dim]* Only fields present in the log[/dim]")
@@ -271,7 +275,7 @@ class RepoCacheApp(App):
                        f"Last record: {escape(m['last_seen'] or 'N/A')}\n"
                        f"Sample quality: {escape(m.get('coverage', 'unknown'))}\n" +
                        f"[dim]{escape(m['detail'])}[/dim]" +
-                       ("\n[yellow]Sample truncated to 8 MB![/yellow]" if m["truncated"] else ""))
+                       ("\n[yellow]Log sample was truncated.[/yellow]" if m["truncated"] else ""))
         self.query_one("#metric-details", Static).update(safe_markup(period_note))
         output = Text("RECENT REQUESTS · JSON log\n", style="bold cyan")
         for item in activity:
@@ -363,9 +367,9 @@ class RepoCacheApp(App):
     def _collect_repo_activity(self, path: str) -> None:
         try:
             report = metrics(self.settings, hours=24, repo=path)
-            if report["available"] and report["requests"]:
+            if report["available"]:
                 result = "yes; last observed " + str(report.get("last_seen", "unknown"))
-            elif self.settings.metrics_log.is_file():
+            elif report.get("history_files_read", 0):
                 result = "not observed (limited log sample)"
             else:
                 result = "unknown (metrics log unavailable)"

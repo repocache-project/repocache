@@ -59,49 +59,119 @@ def test_gzip_decompression_is_bounded(tmp_path):
     assert report["coverage"] == "truncated"
 
 
-def test_tui_can_switch_from_selected_route_to_global_metrics(monkeypatch, tmp_path):
-    pytest.importorskip("textual")
-    from textual.widgets import DataTable, TabbedContent
-    from repocache import tui
+@pytest.mark.parametrize("with_requests", [False, True])
+def test_metrics_observations_match_cli_status_and_tui(tmp_path, monkeypatch, with_requests):
+    from typer.testing import CliRunner
 
-    calls = []
-    sample = {
-        "service": "active", "nginx_config_readable": True,
-        "nginx_config_validated": False, "nginx_config_partial": False,
-        "nginx_config_source": "test",
-        "repos": [{"name": "debian", "path": "/debian/",
-                   "upstream": "https://deb.debian.org/debian/"}],
-        "disk": {"ok": True, "used": 0, "total": 1000, "percent": 0},
-        "metrics": {"hit_rate": None, "available": False, "requests": 0,
-                    "hit": 0, "miss": 0, "errors_5xx": None, "series": [],
-                    "series_unit": "hour", "cache_observed": 0,
-                    "bytes_sent": None, "avg_request_ms": None,
-                    "first_seen": None, "last_seen": None,
-                    "detail": "none", "truncated": False}}
-    monkeypatch.setattr(tui, "Settings", lambda: Settings(metrics_log=tmp_path / "missing"))
-    monkeypatch.setattr(tui, "snapshot", lambda *a, **kw: sample)
+    pytest.importorskip("textual")
+    from textual.widgets import DataTable, Static, TabbedContent
+    from repocache import cli, core, tui
+
+    settings = Settings(metrics_log=tmp_path / "metrics.ndjson")
+    if with_requests:
+        records = [
+            {"timestamp": NOW.isoformat(), "request_uri": "/debian/private?token=SYNTHETIC_SECRET"},
+            {"timestamp": NOW.isoformat(), "repocache_repository": "/alma/",
+             "cache_status": "MISS", "status": 204, "body_bytes_sent": 0},
+        ]
+        settings.metrics_log.write_text("".join(json.dumps(row) + "\n" for row in records))
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
+
+    dump = {"stdout": "location /debian/ { proxy_pass https://example.invalid/debian/; }",
+            "ok": True, "validated": False, "source": "synthetic", "partial": False,
+            "warnings": [], "stderr": ""}
+    monkeypatch.setattr(core, "datetime", FixedClock)
+    monkeypatch.setattr(core, "nginx_config", lambda _: dump)
+    monkeypatch.setattr(core, "service_status", lambda: "active")
+    monkeypatch.setattr(core, "disk_status", lambda _: {"ok": False})
+    monkeypatch.setattr(cli, "settings", lambda: settings)
+    monkeypatch.setattr(tui, "Settings", lambda: settings)
     monkeypatch.setattr(tui, "health", lambda *a, **kw: {"checks": []})
-    def scoped(settings, hours=24, repo=None):
-        calls.append(repo)
-        return dict(sample["metrics"], repo=repo)
-    monkeypatch.setattr(tui, "metrics", scoped)
+
+    keys = ("requests", "hit", "miss", "bypass", "errors_5xx")
+    cli_labels = ("Requests", "Cache HIT", "Cache MISS", "Cache BYPASS", "HTTP 5xx")
+
+    def numbers(report):
+        return tuple(report[key] for key in keys)
+
+    def shown(value):
+        return "N/A" if value is None else str(value)
+
+    def rows(output):
+        return {tuple(cell.strip() for cell in line.split("│")[1:-1])
+                for line in output.splitlines() if line.startswith("│")}
+
+    def check_private(output):
+        assert "/debian/private" not in output
+        assert "SYNTHETIC_SECRET" not in output
+
+    runner = CliRunner()
+    global_counts = (2, 0, 1, 0, 0) if with_requests else (None,) * 5
+    repo_counts = (1, None, None, None, None) if with_requests else (None,) * 5
+    quality = "sampled" if with_requests else "unavailable"
+    for repo_args, expected in (([], global_counts), (["--repo", "/debian/"], repo_counts)):
+        for command in (["metrics", "show"], ["metrics"]):
+            result = runner.invoke(cli.app, [*command, *repo_args, "--json"])
+            assert result.exit_code == 0, result.output
+            report = json.loads(result.stdout)
+            assert report["schema_version"] == 1 and report["ok"] is True
+            assert numbers(report) == expected
+            assert report["coverage"] == quality
+            assert report["bytes_sent"] == (0 if with_requests and not repo_args else None)
+            check_private(result.stdout)
+
+            result = runner.invoke(cli.app, [*command, *repo_args])
+            assert result.exit_code == 0, result.output
+            assert set(zip(cli_labels, map(shown, expected))) <= rows(result.stdout)
+            assert quality in result.stdout
+            check_private(result.stdout)
+
+    for command in (["system", "status"], ["status"]):
+        result = runner.invoke(cli.app, [*command, "--json"])
+        assert result.exit_code == 0, result.output
+        assert numbers(json.loads(result.stdout)["metrics"]) == global_counts
+        check_private(result.stdout)
+        result = runner.invoke(cli.app, command)
+        assert result.exit_code == 0, result.output
+        assert ("Requests (24h sample)", shown(global_counts[0])) in rows(result.stdout)
+        check_private(result.stdout)
 
     async def exercise():
         app = tui.RepoCacheApp(auto_refresh=False)
         async with app.run_test(size=(130, 44)) as pilot:
-            await pilot.pause(0.2)
+            def assert_rendered(expected):
+                requests, hit, miss, bypass, errors = map(shown, expected)
+                overview = str(app.query_one("#cache", Static).render())
+                assert f"HIT: {hit}  |  MISS: {miss}  |  BYPASS: {bypass}" in overview
+                assert f"HTTP 5xx: {errors}" in overview
+                stats = str(app.query_one("#metric-info", Static).render())
+                assert f"Requests (sample): {requests}" in stats
+                assert f"HIT: {hit}    MISS: {miss}    BYPASS: {bypass}" in stats
+                assert f"5xx: {errors}" in stats
+                details = str(app.query_one("#metric-details", Static).render())
+                assert f"Sample quality: {quality}" in details
+                check_private(overview + stats + details + str(app.query_one("#activity", Static).render()))
+
+            await app.workers.wait_for_complete()
+            assert_rendered(global_counts)
             await pilot.press("2")
-            table = app.query_one("#repo-table", DataTable)
-            table.focus()
+            app.query_one("#repo-table", DataTable).focus()
             await pilot.press("enter")
-            await pilot.pause(0.1)
-            assert app._selected_repo == "/debian/"
+            await app.workers.wait_for_complete()
+            assert app._repo_activity["/debian/"].startswith(
+                "yes; last observed" if with_requests else "unknown (metrics log unavailable)")
             await pilot.press("f")
-            await pilot.pause(0.3)
+            await app.workers.wait_for_complete()
             assert app.query_one(TabbedContent).active == "metrics"
-            assert app._metrics_filter == "/debian/"
-            assert "/debian/" in calls
+            assert app._latest["metrics"]["repo"] == "/debian/"
+            assert_rendered(repo_counts)
             await pilot.press("g")
-            await pilot.pause(0.1)
-            assert app._metrics_filter is None
+            await app.workers.wait_for_complete()
+            assert app._latest["metrics"]["repo"] is None
+            assert_rendered(global_counts)
+
     asyncio.run(exercise())

@@ -67,6 +67,8 @@ def test_invalid_route_filters_return_no_metrics(tmp_path, value):
     assert result["available"] is False
     assert result["coverage"] == "unavailable"
     assert "Invalid repository" in result["detail"]
+    for key in ("requests", "hit", "miss", "bypass", "errors_5xx"):
+        assert result[key] is None
 
 
 def test_future_records_are_not_counted(tmp_path):
@@ -74,6 +76,52 @@ def test_future_records_are_not_counted(tmp_path):
     report = metrics(settings, now=NOW, repo="/debian/")
     assert report["available"] is False
     assert report["coverage"] == "no_observations"
+
+
+@pytest.mark.parametrize(("contents", "coverage", "ignored", "files_read"), [
+    ("", "no_observations", 0, 1),
+    ("bad JSON\n", "invalid", 1, 1),
+    (None, "partial", 0, 0),
+])
+def test_no_valid_request_has_no_event_counts(tmp_path, monkeypatch, contents, coverage,
+                                             ignored, files_read):
+    from repocache import core
+
+    path = tmp_path / "metrics.jsonl"
+    path.write_text(contents or "", encoding="utf-8")
+    if contents is None:
+        def unreadable(*args, **kwargs):
+            raise PermissionError("synthetic read denial")
+        monkeypatch.setattr(core, "_tail_bytes", unreadable)
+
+    result = metrics(Settings(metrics_log=path), now=NOW)
+    assert result["available"] is False
+    assert result["coverage"] == coverage
+    assert result["history_files_read"] == files_read
+    assert result["rotation_incomplete"] is (contents is None)
+    assert result["ignored_records"] == ignored
+    assert result["series"] == []
+    for key in ("requests", "hit", "miss", "bypass", "errors_5xx"):
+        assert result[key] is None
+    for key in ("cache_observed", "statuses_observed", "bytes_observed"):
+        assert result[key] == 0
+
+
+@pytest.mark.parametrize(("fields", "cache_count", "errors", "rate"), [
+    ({}, None, None, None),
+    ({"cache_status": "STALE"}, 0, None, 0.0),
+    ({"status": 204}, None, 0, None),
+])
+def test_optional_counts_require_their_own_observations(tmp_path, fields, cache_count,
+                                                        errors, rate):
+    result = metrics(_write(tmp_path, [{"timestamp": NOW.isoformat(), **fields}]), now=NOW)
+    assert result["available"] is True
+    assert result["requests"] == 1
+    assert (result["hit"], result["miss"], result["bypass"]) == (cache_count,) * 3
+    assert result["errors_5xx"] == errors
+    assert result["hit_rate"] == rate
+    assert result["cache_observed"] == int("cache_status" in fields)
+    assert result["statuses_observed"] == int("status" in fields)
 
 
 def test_invalid_records_do_not_imply_complete_sample(tmp_path):
@@ -120,6 +168,7 @@ def test_truncated_sample_is_explicit(tmp_path, monkeypatch):
     assert result["requests"] == 1
     assert result["truncated"] is True
     assert result["coverage"] == "truncated"
+    assert (result["hit"], result["miss"], result["bypass"], result["errors_5xx"]) == (1, 0, 0, 0)
 
 
 def test_missing_and_symlinked_logs_are_unavailable(tmp_path):
@@ -131,6 +180,8 @@ def test_missing_and_symlinked_logs_are_unavailable(tmp_path):
         result = metrics(Settings(metrics_log=path), now=NOW)
         assert not result["available"]
         assert result["coverage"] == "unavailable"
+        for key in ("requests", "hit", "miss", "bypass", "errors_5xx"):
+            assert result[key] is None
 
 
 def test_tui_recent_activity_never_exposes_raw_paths_or_malformed_text():

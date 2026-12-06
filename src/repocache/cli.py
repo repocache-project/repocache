@@ -207,7 +207,7 @@ def show_status(ctx: typer.Context, json_output: bool = typer.Option(False, "--j
     disk = report["disk"]
     table.add_row("Cache disk", f"{human_bytes(disk['used'])} / {human_bytes(disk['total'])} (FS)" if disk["ok"] else "N/A")
     m = report["metrics"]
-    table.add_row("Requests (24h sample)", str(m["requests"]) if m["available"] else "N/A")
+    table.add_row("Requests (24h sample)", str(m["requests"]) if m["requests"] is not None else "N/A")
     table.add_row("Cache HIT (24h sample)", f"{m['hit_rate']}%" if m["hit_rate"] is not None else "N/A")
     table.add_row("Metrics source", str(settings().metrics_log))
     table.add_row("NGINX discovery", report["nginx_config_source"] +
@@ -339,13 +339,13 @@ def show_metrics(ctx: typer.Context, period: str = typer.Option("24h", "--period
     if _json_enabled(ctx, json_output):
         emit_json(data)
         return
-    if not data["available"]:
-        console.print(Panel(data["detail"], title="Metrics unavailable", border_style="yellow"))
-        return
-    table = Table(title=f"◈ Metrics · {period} (log sample)", border_style="cyan", show_header=False)
-    for label, value in [("Requests", str(data["requests"])), ("Cache HIT", str(data["hit"])),
-                         ("Cache MISS", str(data["miss"])), ("Cache BYPASS", str(data.get("bypass", 0))),
-                         ("Sample quality", data.get("coverage", "unknown")),
+    title = f"◈ Metrics · {period} (log sample)" if data["available"] else "Metrics unavailable"
+    table = Table(title=title, border_style="cyan" if data["available"] else "yellow", show_header=False)
+    for label, key in [("Requests", "requests"), ("Cache HIT", "hit"),
+                       ("Cache MISS", "miss"), ("Cache BYPASS", "bypass")]:
+        count = data[key]
+        table.add_row(label, str(count) if count is not None else "N/A")
+    for label, value in [("Sample quality", data.get("coverage", "unknown")),
                          ("HIT rate", f"{data['hit_rate']}%" if data["hit_rate"] is not None else "N/A"),
                          ("HTTP 5xx", str(data["errors_5xx"]) if data["errors_5xx"] is not None else "N/A"),
                          ("Bytes served (when recorded)", human_bytes(data["bytes_sent"])),
@@ -365,7 +365,7 @@ def show_metrics(ctx: typer.Context, period: str = typer.Option("24h", "--period
         console.print(graph)
     console.print(f"[dim]{data['detail']}[/dim]")
     if data["truncated"]:
-        console.print("[yellow]Log truncated to the last 8 MB; history may be incomplete.[/yellow]")
+        console.print("[yellow]Log sample was truncated; history may be incomplete.[/yellow]")
 
 
 @app.command("health")
