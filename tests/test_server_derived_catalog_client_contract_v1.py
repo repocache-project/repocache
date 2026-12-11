@@ -1,15 +1,23 @@
 """Client/derived catalog schema contract, without publication or sources edits."""
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 from pathlib import Path
 
+import pytest
+
 from repocache.server_derived_catalog_candidate_v1 import (
+    DerivedCatalogCandidateError,
     preview_derived_catalog_from_nginx_dump,
 )
 from repocache.server_nginx_repository_bundle_v1 import (
     render_repository_nginx_bundle_candidate,
+)
+
+from test_server_derived_catalog_candidate_v1 import (
+    doc, dump, https_dump, preview, strict_preview,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -78,3 +86,79 @@ def test_disabled_route_is_not_usable_via_standalone_client(monkeypatch):
         "urls": ["https://mirror.example.invalid/almalinux/10/BaseOS/x86_64/os/"]
     }, fetched) == "unknown"
     assert preview["installed_catalog_publication_verified"] is False
+
+
+@pytest.mark.parametrize("build", [preview, strict_preview])
+@pytest.mark.parametrize("scheme,host,port,listener", [
+    ("https", "Mirror", "", "cache"),
+    ("https", "mirror", ":0443", "cache"),
+    ("https", "mirror", ":08443", "cache"),
+    ("HtTpS", "mirror", "", "cache"),
+    ("https", "mirror", "", "Cache"),
+])
+def test_candidate_refuses_url_spelling_rejected_by_standalone_client(
+    build, scheme, host, port, listener,
+):
+    source = doc()
+    upstream = f"{scheme}://{host}.example.invalid{port}/Apt/CaseSensitive/"
+    source["repositories"][0]["upstream"]["base_url"] = upstream
+    source["deployment"]["listen"]["hostname"] = f"{listener}.example.invalid"
+    before = copy.deepcopy(source)
+    incompatible = {"schema": 1, "repositories": [{
+        "upstream": upstream,
+        "cache": f"https://{listener}.example.invalid/__repocache/repos/debian-trixie-main/",
+    }]}
+    with pytest.raises(client.ClientError, match=r"^Invalid catalog URL$"):
+        client._validate_catalog("https://cache.example.invalid", incompatible)
+    with pytest.raises(
+        DerivedCatalogCandidateError, match=r"^CATALOG_CANDIDATE_CLIENT_URL_INVALID$",
+    ):
+        build(source)
+    assert source == before
+
+
+@pytest.mark.parametrize("build", [preview, strict_preview])
+@pytest.mark.parametrize("upstream_port,listen_port", [
+    ("", 443), (":443", 443), (":8443", 8444),
+])
+def test_candidate_preserves_canonical_urls_and_omits_disabled_url_spelling(
+    build, upstream_port, listen_port,
+):
+    source = doc(active=("debian-trixie-main",))
+    upstream = f"https://mirror.example.invalid{upstream_port}/Apt/CaseSensitive/"
+    source["repositories"][0]["upstream"]["base_url"] = upstream
+    source["repositories"][1]["upstream"]["base_url"] = (
+        "https://Mirror.example.invalid:0443/almalinux/10/BaseOS/x86_64/os/"
+    )
+    source["deployment"]["listen"]["https_port"] = listen_port
+    before = copy.deepcopy(source)
+    origin = "https://cache.example.invalid"
+    if listen_port != 443:
+        origin += f":{listen_port}"
+    result = build(source)
+    expected = {"schema": 1, "repositories": [{
+        "upstream": upstream,
+        "cache": origin + "/__repocache/repos/debian-trixie-main/",
+    }]}
+    assert result["candidate_catalog"] == expected
+    assert client._validate_catalog(origin, result["candidate_catalog"]) == expected
+    assert all(value is False for key, value in result.items()
+               if key.startswith("authorizes_"))
+    assert source == before
+
+
+@pytest.mark.parametrize("build,render_dump", [
+    (preview, dump), (strict_preview, https_dump),
+])
+def test_malformed_url_still_fails_install_validation(build, render_dump):
+    source = doc()
+    raw = render_dump(source)
+    source["repositories"][0]["upstream"]["base_url"] = (
+        "https://mirror.example.invalid:bad/Apt/"
+    )
+    before = copy.deepcopy(source)
+    with pytest.raises(
+        DerivedCatalogCandidateError, match=r"^CATALOG_CANDIDATE_RENDER_INVALID$",
+    ):
+        build(source, raw=raw)
+    assert source == before

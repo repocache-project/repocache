@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 from repocache.server_install_v1 import validate_install_document
 from repocache.server_nginx_repository_bundle_v1 import (
@@ -34,6 +35,14 @@ class DerivedCatalogCandidateError(ValueError):
 
 def _deny(code: str) -> None:
     raise DerivedCatalogCandidateError("CATALOG_CANDIDATE_" + code)
+
+
+def _client_url_is_canonical(value: str) -> bool:
+    # Install validation and route construction already bound URL syntax.
+    # The standalone client also requires exact spelling after parsing.
+    parsed = urlsplit(value)
+    port = "" if parsed.port is None else f":{parsed.port}"
+    return value == f"https://{parsed.hostname}{port}{parsed.path}"
 
 
 def preview_derived_catalog_from_nginx_dump(
@@ -135,6 +144,9 @@ def preview_derived_catalog_from_nginx_dump(
     if (len({row["upstream"] for row in mapped}) != len(mapped)
             or len({row["cache"] for row in mapped}) != len(mapped)):
         _deny("CLIENT_MAPPING_AMBIGUOUS")
+    if any(not _client_url_is_canonical(url)
+           for row in mapped for url in row.values()):
+        _deny("CLIENT_URL_INVALID")
     mapped.sort(key=lambda item: (item["upstream"], item["cache"]))
     catalog = {"schema": 1, "repositories": mapped}
     if len(json.dumps(catalog, sort_keys=True).encode("utf-8")) > _MAX_CATALOG:
