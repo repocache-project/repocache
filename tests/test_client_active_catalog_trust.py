@@ -5,9 +5,15 @@ package-manager sources, trust unsigned metadata or claim native VM support.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import importlib.util
 import json
+import os
+import ssl
+from contextlib import contextmanager
 from pathlib import Path
+from urllib.error import URLError
 from urllib.request import HTTPSHandler, ProxyHandler
 
 import pytest
@@ -269,3 +275,205 @@ def test_explicit_catalog_context_enforces_real_loopback_tls_despite_ambient_ca(
         assert not (tmp_path / "ambient.keys").exists()
     finally:
         backend.close()
+
+
+@pytest.fixture(scope="module")
+def trust_certificates(tmp_path_factory):
+    from scripts.ci_client_native_fallback import checked
+
+    root = tmp_path_factory.mktemp("explicit-tls")
+    ca, ca_key = root / "ca.pem", root / "ca.key"
+    checked([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        "-subj", "/CN=Disposable catalog CA", "-keyout", str(ca_key), "-out", str(ca),
+        "-addext", "basicConstraints=critical,CA:TRUE",
+        "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+    ])
+    key, request = root / "server.key", root / "server.csr"
+    checked([
+        "openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes",
+        "-subj", "/CN=localhost", "-keyout", str(key), "-out", str(request),
+    ])
+    extensions = root / "leaf.cnf"
+    extensions.write_text(
+        "[server]\nbasicConstraints=critical,CA:FALSE\n"
+        "keyUsage=critical,digitalSignature,keyEncipherment\n"
+        "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n"
+        "[other]\nbasicConstraints=critical,CA:FALSE\n"
+        "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.2\n",
+        encoding="ascii",
+    )
+    certificates = {"ca": ca, "key": key}
+    for serial, (name, section, self_signed) in enumerate((
+        ("signed", "server", False), ("other_name", "other", False),
+        ("self_signed", "server", True), ("replacement", "server", True),
+    ), start=100):
+        cert = root / f"{name}.pem"
+        signer = (["-signkey", str(key)] if self_signed else
+                  ["-CA", str(ca), "-CAkey", str(ca_key)])
+        checked([
+            "openssl", "x509", "-req", "-in", str(request), "-days", "1",
+            *signer, "-set_serial", str(serial), "-extfile", str(extensions),
+            "-extensions", section, "-out", str(cert),
+        ])
+        certificates[name] = cert
+
+    # Give the signed leaf an ordered interval wholly in the past.
+    (root / "index").touch()
+    (root / "serial").write_text("2000\n", encoding="ascii")
+    config = root / "ca.cnf"
+    config.write_text(
+        "[ca]\ndefault_ca=fixture\n[fixture]\n"
+        f"database={root / 'index'}\nserial={root / 'serial'}\n"
+        f"new_certs_dir={root}\ncertificate={ca}\nprivate_key={ca_key}\n"
+        "default_md=sha256\npolicy=fixture_subject\n"
+        "[fixture_subject]\ncommonName=supplied\n",
+        encoding="ascii",
+    )
+    expired = root / "expired.pem"
+    checked([
+        "openssl", "ca", "-batch", "-config", str(config), "-extfile", str(extensions),
+        "-extensions", "server", "-startdate", "20000101000000Z",
+        "-enddate", "20000102000000Z", "-notext", "-in", str(request), "-out", str(expired),
+    ])
+    certificates["expired"] = expired
+    return certificates
+
+
+def _der_fingerprint(pem):
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem.decode("ascii"))).hexdigest()
+
+
+@pytest.fixture
+def trust_catalog(tmp_path, trust_certificates):
+    from scripts.ci_client_native_fallback import HTTPBackend
+
+    www = tmp_path / "www"
+    catalog = www / ".well-known/repocache/catalog.json"
+    catalog.parent.mkdir(parents=True)
+    catalog.write_text('{"schema":1,"repositories":[]}', encoding="ascii")
+
+    @contextmanager
+    def serve(identity):
+        backend = HTTPBackend(
+            www, certificate=trust_certificates[identity], key=trust_certificates["key"],
+        )
+        try:
+            yield backend.origin.removesuffix("/repo/"), backend.hits
+        finally:
+            backend.close()
+
+    return serve
+
+
+@pytest.mark.parametrize(("anchor", "peer", "ca_count"), [
+    ("ca", "signed", 1), ("self_signed", "self_signed", 0),
+])
+def test_preflight_selected_native_trust_forms(
+    anchor, peer, ca_count, trust_certificates, trust_catalog,
+):
+    pem = trust_certificates[anchor].read_bytes()
+    if anchor == "self_signed":
+        pem = pem.replace(b"\n", b"\r\n").removesuffix(b"\r\n")
+    context = client._explicit_tls_trust_context(pem, _der_fingerprint(pem))
+    assert context.cert_store_stats() == {"x509": 1, "x509_ca": ca_count, "crl": 0}
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+    assert not context.hostname_checks_common_name
+    assert context.verify_flags == ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).verify_flags
+    with trust_catalog(peer) as (origin, hits):
+        assert client._catalog(origin, context=context) == {"schema": 1, "repositories": []}
+        assert hits == ["GET /.well-known/repocache/catalog.json"]
+
+
+def test_preflight_refuses_invalid_or_mixed_inputs(trust_certificates):
+    pem = trust_certificates["ca"].read_bytes()
+    fingerprint = _der_fingerprint(pem)
+    with pytest.raises(client.ClientError, match="fingerprint mismatch"):
+        client._explicit_tls_trust_context(pem, "0" * 64)
+    for bad in (None, b"0" * 64, fingerprint.upper(), fingerprint + "\n", "0:" * 32):
+        with pytest.raises(client.ClientError, match="Invalid explicit TLS SHA-256 fingerprint"):
+            client._explicit_tls_trust_context(pem, bad)
+
+    for bad in (
+        None, bytearray(pem), b"", b"x" * 65_537, b"-----BEGIN CERTIFICATE-----\n",
+        pem + pem, pem + b"extra", pem + trust_certificates["key"].read_bytes(),
+        b"secret input\n" + pem,
+    ):
+        with pytest.raises(client.ClientError, match="^Invalid explicit TLS certificate material$"):
+            client._explicit_tls_trust_context(bad, fingerprint)
+
+    der = ssl.PEM_cert_to_DER_cert(pem.decode("ascii"))
+    for bad in (der + der, der + b"extra", b"\x30\x00", b"\x30\x81\x00"):
+        disguised = (b"-----BEGIN CERTIFICATE-----\n" + base64.encodebytes(bad)
+                     + b"-----END CERTIFICATE-----\n")
+        with pytest.raises(client.ClientError, match="^Invalid explicit TLS certificate material$"):
+            client._explicit_tls_trust_context(disguised, hashlib.sha256(bad).hexdigest())
+
+
+def test_preflight_refuses_a_prepopulated_native_store(monkeypatch, trust_certificates):
+    pem = trust_certificates["ca"].read_bytes()
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(cadata=pem.decode("ascii"))
+    monkeypatch.setattr(ssl, "SSLContext", lambda *_: context)
+    with pytest.raises(client.ClientError, match="Isolated explicit TLS trust is unavailable"):
+        client._explicit_tls_trust_context(pem, _der_fingerprint(pem))
+
+
+@pytest.mark.parametrize(("anchor", "peer", "verify_code"), [
+    ("ca", "other_name", 64),
+    ("ca", "expired", 10),
+    ("self_signed", "replacement", 18),
+    ("signed", "signed", 20),
+])
+def test_preflight_defers_identity_and_validity_to_native_verification(
+    anchor, peer, verify_code, trust_certificates, trust_catalog,
+):
+    pem = trust_certificates[anchor].read_bytes()
+    context = client._explicit_tls_trust_context(pem, _der_fingerprint(pem))
+    with trust_catalog(peer) as (origin, hits):
+        with pytest.raises(URLError) as error:
+            client._fetch_json(origin + "/.well-known/repocache/catalog.json",
+                               max_bytes=client.MAX_CATALOG_BYTES, context=context)
+        assert isinstance(error.value.reason, ssl.SSLCertVerificationError)
+        assert error.value.reason.verify_code == verify_code
+        assert not hits
+
+
+@pytest.mark.parametrize("ambient", ["SSL_CERT_FILE", "SSL_CERT_DIR"])
+def test_preflight_ignores_ambient_trust_keylog_and_proxy(
+    ambient, tmp_path, monkeypatch, trust_certificates, trust_catalog,
+):
+    from scripts.ci_client_native_fallback import checked
+
+    ca = trust_certificates["ca"]
+    capath = tmp_path / "ambient-ca"
+    capath.mkdir()
+    subject_hash = checked(["openssl", "x509", "-in", str(ca), "-subject_hash",
+                            "-noout"]).stdout.strip()
+    (capath / (subject_hash + ".0")).symlink_to(ca)
+    keylog = tmp_path / "ambient.keys"
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca if ambient == "SSL_CERT_FILE" else
+                                           tmp_path / "missing-ca.pem"))
+    monkeypatch.setenv("SSL_CERT_DIR", str(capath if ambient == "SSL_CERT_DIR" else
+                                          tmp_path / "missing-ca-dir"))
+    monkeypatch.setenv("SSLKEYLOGFILE", str(keylog))
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("no_proxy", "")
+    before = os.environ.copy()
+    unrelated = trust_certificates["self_signed"].read_bytes()
+    context = client._explicit_tls_trust_context(unrelated, _der_fingerprint(unrelated))
+    with trust_catalog("signed") as (origin, hits):
+        with pytest.raises(client.ClientError, match="Catalog unavailable"):
+            client._catalog(origin, context=context)
+        assert not hits
+        selected = ca.read_bytes()
+        context = client._explicit_tls_trust_context(selected, _der_fingerprint(selected))
+        assert client._catalog(origin, context=context) == {"schema": 1, "repositories": []}
+        assert context.keylog_filename is None
+        assert not keylog.exists()
+        assert os.environ == before
+
+        # The unchanged no-context path still uses the default CA sources.
+        monkeypatch.delenv("SSLKEYLOGFILE")
+        assert client._catalog(origin) == {"schema": 1, "repositories": []}
+        assert hits == ["GET /.well-known/repocache/catalog.json"] * 2

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import configparser
 import base64
+import binascii
 import hashlib
 import hmac
 import ipaddress
@@ -28,6 +29,7 @@ from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler, 
 
 CONFIG_FILE = Path("/etc/repocache-client/config.json")
 MAX_CATALOG_BYTES = 512_000
+_MAX_TRUST_PEM_BYTES = 65_536
 
 
 class ClientError(ValueError):
@@ -413,6 +415,79 @@ def _strict_catalog_pairs(pairs: list[tuple[str, object]]) -> dict:
             raise ClientError("Duplicate catalog JSON field")
         result[key] = value
     return result
+
+
+def _single_certificate_der(pem: bytes) -> bytes:
+    if type(pem) is not bytes or not 1 <= len(pem) <= _MAX_TRUST_PEM_BYTES:
+        raise ClientError("Invalid explicit TLS certificate material")
+    envelope = re.fullmatch(
+        rb"-----BEGIN CERTIFICATE-----\r?\n"
+        rb"((?:[A-Za-z0-9+/=]+\r?\n)+)"
+        rb"-----END CERTIFICATE-----(?:\r?\n)?",
+        pem,
+    )
+    if envelope is None:
+        raise ClientError("Invalid explicit TLS certificate material")
+    encoded = b"".join(envelope[1].splitlines())
+    try:
+        der = base64.b64decode(encoded, validate=True)
+    except binascii.Error:
+        raise ClientError("Invalid explicit TLS certificate material") from None
+    if base64.b64encode(der) != encoded or len(der) < 2 or der[0] != 0x30:
+        raise ClientError("Invalid explicit TLS certificate material")
+
+    # cadata can consume multiple DER objects. Require one definite-length
+    # DER SEQUENCE occupying the complete payload before calling OpenSSL.
+    length = der[1]
+    header = 2
+    if length >= 0x80:
+        width = length & 0x7f
+        if width not in (1, 2) or len(der) < 2 + width or der[2] == 0:
+            raise ClientError("Invalid explicit TLS certificate material")
+        header += width
+        length = int.from_bytes(der[2:header])
+        if length < 0x80:
+            raise ClientError("Invalid explicit TLS certificate material")
+    if header + length != len(der):
+        raise ClientError("Invalid explicit TLS certificate material")
+    return der
+
+
+def _explicit_tls_trust_context(
+    certificate_pem: bytes, expected_sha256: str,
+) -> ssl.SSLContext:
+    """Preflight one public PEM certificate against a separately supplied digest.
+
+    Accept up to 64 KiB of PEM and 64 lowercase hex digits (SHA-256 of DER).
+    A match checks the selected bytes only. The caller must independently
+    authenticate the fingerprint and select the intended HTTPS origin.
+    Pass the result to the catalog TLS seam for native chain, validity and SAN
+    checks. With a CA anchor, the digest does not pin the peer leaf. This
+    offline helper does not enroll trust or verify a network connection.
+    """
+    if type(expected_sha256) is not str or not re.fullmatch(
+        r"[0-9a-f]{64}", expected_sha256,
+    ):
+        raise ClientError("Invalid explicit TLS SHA-256 fingerprint")
+    der = _single_certificate_der(certificate_pem)
+    if not hmac.compare_digest(hashlib.sha256(der).hexdigest(), expected_sha256):
+        raise ClientError("Explicit TLS certificate fingerprint mismatch")
+
+    # No default CA load, inherited key log, file paths or TLS connection.
+    # A CA anchor authorizes native chain validation. A self-signed server
+    # certificate can be selected directly where OpenSSL accepts that form.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    if any(context.cert_store_stats().values()) or context.keylog_filename is not None:
+        raise ClientError("Isolated explicit TLS trust is unavailable")
+    context.hostname_checks_common_name = False
+    try:
+        context.load_verify_locations(cadata=der)
+    except ssl.SSLError:
+        raise ClientError("Invalid explicit TLS certificate material") from None
+    store = context.cert_store_stats()
+    if store["x509"] != 1 or store["crl"]:
+        raise ClientError("Isolated explicit TLS trust is unavailable")
+    return context
 
 
 def _fetch_json(url: str, *, max_bytes: int, context: ssl.SSLContext | None = None):
