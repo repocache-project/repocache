@@ -18,7 +18,7 @@ from repocache.server_install_v1 import (
     ID, MAX_INT, validate_install_document,
 )
 from repocache.server_repository_plan_v1 import (
-    RepositoryPlanError, _canonical_identity, _effective_configuration,
+    RepositoryPlanError, _canonical_identity, _repository_update_changes,
     _reserved_snapshot, _validated_candidate,
     plan_repository_change, propose_automatic_repository_id,
 )
@@ -79,8 +79,7 @@ def _desired_config_revalidation_ids(
     return sorted(
         identifier for identifier in before.keys() & after.keys()
         if deployment_changed
-        or _effective_configuration(before[identifier])
-           != _effective_configuration(after[identifier])
+        or _repository_update_changes(before[identifier], after[identifier])
     )
 
 
@@ -146,8 +145,7 @@ def plan_declarative_reconciliation(
     candidate["repositories"] = [
         (copy.deepcopy(repo)
          if repo["id"] not in updates
-         or _effective_configuration(updates[repo["id"]])
-            == _effective_configuration(repo)
+         or not _repository_update_changes(repo, updates[repo["id"]])
          else copy.deepcopy(updates[repo["id"]]))
         for repo in existing
     ]
@@ -292,7 +290,7 @@ def _plan_untrusted_partial_transition(
         digest = hashlib.sha256(_canonical_identity(new).encode("utf-8")).hexdigest()
         if digest != hashlib.sha256(_canonical_identity(old).encode("utf-8")).hexdigest():
             raise ReconciliationPlanError("persistence: identity reassignment unsupported")
-        if _effective_configuration(old) != _effective_configuration(new):
+        if _repository_update_changes(old, new):
             changed_ids.append(identifier)
         projections.append({
             "id": identifier,
