@@ -15,6 +15,7 @@ import hashlib
 import json
 from typing import Any
 
+from repocache.server_derived_catalog_candidate_v1 import _client_url_is_canonical
 from repocache.server_install_v1 import (
     ID,
     MAX_INT,
@@ -103,6 +104,15 @@ def _effective_configuration(repo: dict[str, Any]) -> str:
     )
 
 
+def _repository_update_changes(current: dict[str, Any],
+                               proposed: dict[str, Any]) -> bool:
+    """Compare validated updates, including an explicit client URL repair."""
+    if _effective_configuration(current) != _effective_configuration(proposed):
+        return True
+    return (not _client_url_is_canonical(current["upstream"]["base_url"])
+            and _client_url_is_canonical(proposed["upstream"]["base_url"]))
+
+
 def plan_repository_change(
     current_document: dict[str, Any],
     *,
@@ -163,8 +173,7 @@ def plan_repository_change(
         if target not in positions:
             raise RepositoryPlanError("update: repository not found")
         value = _validated_candidate(base, proposed_repository)
-        # Same effective semantics should not produce a spurious transaction.
-        if _effective_configuration(repos[positions[target]]) != _effective_configuration(value):
+        if _repository_update_changes(repos[positions[target]], value):
             repos[positions[target]] = value
     else:
         target = _id(repository_id)
