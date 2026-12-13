@@ -192,28 +192,82 @@ def dashboard(ctx: typer.Context, auto: bool = typer.Option(True, "--auto/--no-a
     tui_launch(auto_refresh=auto, interval=interval)
 
 
+VENDOR_NGINX_LABEL = "Vendor NGINX (nginx.service)"
+MANAGED_NGINX_NOTE = "Managed NGINX observation: unverified"
+DIRECT_CONFIG_SOURCE = "NGINX files (direct read)"
+
+
+def diagnostic_value(value: object) -> str:
+    """Keep displayed source values on one line and free of control characters."""
+    return "".join(char if char.isprintable() else "�" for char in str(value))
+
+
+def nginx_default_context(config: Settings, flag: str) -> str:
+    return f"{diagnostic_value(config.nginx_bin)} {flag} (executable's default context)"
+
+
+def diagnostic_discovery(config: Settings, source: str) -> str:
+    if config.nginx_dump_file:
+        return f"Dump override: {diagnostic_value(config.nginx_dump_file)}"
+    if source == DIRECT_CONFIG_SOURCE:
+        return f"Direct read from {diagnostic_value(config.nginx_conf)}"
+    if source == "nginx -T":
+        return nginx_default_context(config, "-T")
+    if source == "nginx -T (partial)":
+        return f"Partial dump: {nginx_default_context(config, '-T')}"
+    if source == "unavailable":
+        return f"Unavailable ({nginx_default_context(config, '-T')}; direct read unsuccessful)"
+    return "Unknown discovery source"
+
+
+def diagnostic_check_text(item: Dict[str, str], config: Settings) -> tuple[str, str]:
+    name, detail = item["name"], diagnostic_value(item["detail"])
+    if name == "NGINX service":
+        return VENDOR_NGINX_LABEL, detail
+    if name == "NGINX syntax":
+        detail = detail.removesuffix(". Run sudo repocache config check")
+        return name, f"{nginx_default_context(config, '-t')} · {detail}"
+    if name == "Filesystem cache":
+        return "Cache filesystem", f"{diagnostic_value(config.cache_dir)} · {detail}"
+    if name == "Metrics log":
+        return "Metrics log file/access check", detail
+    if name == "Repository discovery":
+        if config.nginx_dump_file:
+            return name, f"{diagnostic_discovery(config, '')} · {detail}"
+        count, marker, summary = detail.partition(" proxy_pass routes · source: ")
+        if marker and count.isascii() and count.isdecimal():
+            source, separator, qualifiers = summary.partition(" · ")
+            discovery = diagnostic_discovery(config, source)
+            return name, f"{discovery} · {count} proxy_pass routes{separator}{qualifiers}"
+        return name, f"{diagnostic_discovery(config, 'unavailable')} · {detail}"
+    return name, detail
+
+
 @app.command("status")
 def show_status(ctx: typer.Context, json_output: bool = typer.Option(False, "--json", help="JSON format")) -> None:
     """Show NGINX, repository, disk and metrics status."""
-    report = snapshot(settings())
+    config = settings()
+    report = snapshot(config)
     if _json_enabled(ctx, json_output):
         emit_json(report)
         return
     table = Table(title="◈ REPOCACHE · Overview", border_style="cyan")
     table.add_column("Component", style="cyan", no_wrap=True)
-    table.add_column("Status / value")
-    table.add_row("NGINX service", indicator(report["service"]))
-    table.add_row("Proxy repositories", str(len(report["repos"])) if report["nginx_config_readable"] else "N/A (nginx -T failed)")
+    table.add_column("Status / value", overflow="fold")
+    table.add_row(VENDOR_NGINX_LABEL, indicator(report["service"]))
+    table.add_row("Proxy repositories", str(len(report["repos"])) if report["nginx_config_readable"] else "N/A (discovery unavailable)")
     disk = report["disk"]
-    table.add_row("Cache disk", f"{human_bytes(disk['used'])} / {human_bytes(disk['total'])} (FS)" if disk["ok"] else "N/A")
+    table.add_row("Cache filesystem", f"{human_bytes(disk['used'])} / {human_bytes(disk['total'])}" if disk["ok"] else "N/A")
+    table.add_row("Cache path", Text(diagnostic_value(disk.get("path", config.cache_dir))))
     m = report["metrics"]
     table.add_row("Requests (24h sample)", str(m["requests"]) if m["requests"] is not None else "N/A")
     table.add_row("Cache HIT (24h sample)", f"{m['hit_rate']}%" if m["hit_rate"] is not None else "N/A")
-    table.add_row("Metrics source", str(settings().metrics_log))
-    table.add_row("NGINX discovery", report["nginx_config_source"] +
-                  (" (not validated)" if not report["nginx_config_validated"] else ""))
+    table.add_row("Log sample source", Text(diagnostic_value(m.get("source", config.metrics_log))))
+    discovery = diagnostic_discovery(config, report["nginx_config_source"])
+    validation = "" if report["nginx_config_validated"] else " · syntax unverified"
+    table.add_row("NGINX discovery", Text(discovery + validation))
     console.print(table)
-    console.print("[dim]Note: disk usage covers the filesystem; metrics reflect a limited JSON log sample.[/dim]")
+    console.print(Text(MANAGED_NGINX_NOTE, style="dim"))
 
 
 @system_app.command("status")
@@ -227,7 +281,8 @@ def system_status(ctx: typer.Context,
 @repos_app.command("list")
 def repos_list(ctx: typer.Context, json_output: bool = typer.Option(False, "--json")) -> None:
     """Discover proxy_pass routes (nginx -T or direct include-file reads)."""
-    data = nginx_config(settings())
+    config = settings()
+    data = nginx_config(config)
     repos = discover_repos(data["stdout"])
     if _json_enabled(ctx, json_output):
         emit_json({"ok": data["ok"], "validated": data["validated"],
@@ -235,9 +290,9 @@ def repos_list(ctx: typer.Context, json_output: bool = typer.Option(False, "--js
                    "warnings": data["warnings"], "repos": repos,
                    "error": data["stderr"] if not data["validated"] else ""})
         return
-    if data["ok"] and not data["validated"]:
-        console.print(Text(f"Discovered via {data['source']}; nginx did NOT validate this configuration.", style="yellow"))
-    elif not data["ok"]:
+    validation = "syntax validated" if data["validated"] else "syntax unverified"
+    console.print(Text(f"Discovery: {diagnostic_discovery(config, data['source'])} · {validation}"))
+    if not data["ok"]:
         console.print(Text("Could not read configuration: " +
                            (data["stderr"] or "; ".join(data["warnings"])), style="yellow"))
     if data["partial"]:
@@ -247,7 +302,7 @@ def repos_list(ctx: typer.Context, json_output: bool = typer.Option(False, "--js
     table.add_column("Location")
     table.add_column("proxy_pass")
     for repo in repos:
-        table.add_row(repo["name"], repo["path"], repo["upstream"])
+        table.add_row(*(Text(diagnostic_value(repo[key])) for key in ("name", "path", "upstream")))
     console.print(table)
     if not repos:
         console.print("[yellow]No proxy_pass locations found. The configuration may use dynamic upstreams or be inaccessible.[/yellow]")
@@ -298,16 +353,21 @@ def repo_test(ctx: typer.Context, name: str, json_output: bool = typer.Option(Fa
 @cache_app.command("stats")
 def cache_stats(ctx: typer.Context, json_output: bool = typer.Option(False, "--json")) -> None:
     """Show filesystem usage for the cache mount (not cache file sizes)."""
-    data = disk_status(settings().cache_dir)
+    config = settings()
+    data = disk_status(config.cache_dir)
     if _json_enabled(ctx, json_output):
         emit_json(data)
         return
+    path = diagnostic_value(data.get("path", config.cache_dir))
     if not data["ok"]:
-        console.print(f"[red]{data.get('reason', 'Unavailable')}[/red]")
+        console.print(Text(f"Cache filesystem at {path}: {diagnostic_value(data.get('reason', 'Unavailable'))}",
+                           style="red"))
         raise typer.Exit(1)
     used, total = human_bytes(data["used"]), human_bytes(data["total"])
-    console.print(Panel(f"[cyan]{data['path']}[/cyan]\n{used} of {total} used ({data['percent']}%)\n"
-                        f"[dim]{data['note']}[/dim]", title="Storage", border_style="cyan"))
+    body = Text(path + "\n", style="cyan")
+    body.append(f"{used} of {total} used ({data['percent']}%)\n")
+    body.append(data["note"], style="dim")
+    console.print(Panel(body, title="Cache filesystem", border_style="cyan"))
 
 
 def parse_period(period: str) -> int:
@@ -335,11 +395,14 @@ def show_metrics(ctx: typer.Context, period: str = typer.Option("24h", "--period
                  repo: Optional[str] = typer.Option(None, "--repo", help="Filter by repository path"),
                  json_output: bool = typer.Option(False, "--json")) -> None:
     """Display request statistics and histogram from JSON logs."""
-    data = metrics_report(settings(), hours=parse_period(period), repo=repo)
+    config = settings()
+    data = metrics_report(config, hours=parse_period(period), repo=repo)
     if _json_enabled(ctx, json_output):
         emit_json(data)
         return
     title = f"◈ Metrics · {period} (log sample)" if data["available"] else "Metrics unavailable"
+    console.print(Text(f"Log sample source: {diagnostic_value(data.get('source', config.metrics_log))}",
+                       style="dim"))
     table = Table(title=title, border_style="cyan" if data["available"] else "yellow", show_header=False)
     for label, key in [("Requests", "requests"), ("Cache HIT", "hit"),
                        ("Cache MISS", "miss"), ("Cache BYPASS", "bypass")]:
@@ -372,17 +435,20 @@ def show_metrics(ctx: typer.Context, period: str = typer.Option("24h", "--period
 def health(ctx: typer.Context, deep: bool = typer.Option(False, "--deep", help="Include external upstream probes"),
            json_output: bool = typer.Option(False, "--json")) -> None:
     """Check NGINX, logs and cache; --deep performs external requests."""
-    data = health_report(settings(), deep=deep)
+    config = settings()
+    data = health_report(config, deep=deep)
     if _json_enabled(ctx, json_output):
         emit_json(data)
     else:
         table = Table(title="◈ REPOCACHE Diagnostics", border_style="cyan")
         table.add_column("Check", style="cyan")
         table.add_column("Result")
-        table.add_column("Details")
+        table.add_column("Details", overflow="fold")
         for item in data["checks"]:
-            table.add_row(item["name"], indicator(item["result"]), Text(item["detail"] or "-"))
+            name, detail = diagnostic_check_text(item, config)
+            table.add_row(Text(name), indicator(item["result"]), Text(detail or "-"))
         console.print(table)
+        console.print(Text(MANAGED_NGINX_NOTE, style="dim"))
         if deep:
             console.print("[dim]Upstream probes do not verify access through the REPOCACHE address.[/dim]")
     if not data["ok"]:
@@ -461,7 +527,8 @@ def service_show(ctx: typer.Context) -> None:
     """Show NGINX status via systemctl."""
     _require_text_output(ctx)
     state = service_status()
-    console.print("NGINX service:", indicator(state))
+    console.print(VENDOR_NGINX_LABEL + ":", indicator(state))
+    console.print(Text(MANAGED_NGINX_NOTE, style="dim"))
     if state != "active":
         raise typer.Exit(1)
 
@@ -522,7 +589,9 @@ def service_reload(ctx: typer.Context, yes: bool = typer.Option(False, "--yes", 
 def config_check(ctx: typer.Context) -> None:
     """Run nginx -t without modifying configuration."""
     _require_text_output(ctx)
-    result = command([settings().nginx_bin, "-t"], timeout=12)
+    config = settings()
+    result = command([config.nginx_bin, "-t"], timeout=12)
+    console.print(Text(f"Syntax check: {nginx_default_context(config, '-t')}", style="dim"))
     console.print(Text(result["stderr"] or result["stdout"]))
     if not result["ok"]:
         raise typer.Exit(1)
@@ -696,11 +765,14 @@ def config_show(ctx: typer.Context) -> None:
     _require_text_output(ctx)
     config = settings()
     table = Table(show_header=False, title="REPOCACHE data sources")
-    table.add_row("Cache", str(config.cache_dir))
-    table.add_row("Metrics", str(config.metrics_log))
-    table.add_row("NGINX executable", str(config.nginx_bin))
-    table.add_row("Repository discovery", "nginx -T, with direct-file fallback" if not config.nginx_dump_file else config.nginx_dump_file)
-    table.add_row("NGINX configuration file", str(config.nginx_conf))
+    table.add_column()
+    table.add_column(overflow="fold")
+    table.add_row("Cache filesystem path", Text(diagnostic_value(config.cache_dir)))
+    table.add_row("Log sample path", Text(diagnostic_value(config.metrics_log)))
+    table.add_row("Syntax check", Text(nginx_default_context(config, "-t")))
+    table.add_row("Repository discovery", Text(diagnostic_discovery(config, "nginx -T")))
+    if not config.nginx_dump_file:
+        table.add_row("Configured direct-read fallback", Text(diagnostic_value(config.nginx_conf)))
     console.print(table)
 
 
