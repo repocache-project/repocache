@@ -21,7 +21,9 @@ from textual.widgets import DataTable, Footer, Header, Sparkline, Static, Tabbed
 
 from repocache.rendering import safe_markup
 from repocache.submissions import SubmissionQueue, SubmissionError
-from repocache.cli import human_bytes
+from repocache.cli import (
+    MANAGED_NGINX_NOTE, diagnostic_check_text, diagnostic_discovery, diagnostic_value, human_bytes,
+)
 from repocache.core import (
     Settings, _tail_bytes, disk_status, health, metrics, probe_upstream, service_status, snapshot, timestamp,
 )
@@ -73,9 +75,9 @@ class RepoCacheApp(App):
     #repo-note { min-height: 3; height: auto; }
     #repo-detail { height: 10; }
     #metric-info { height: 10; }
-    #metric-details { height: 8; }
+    #metric-details { min-height: 8; height: auto; }
     #health-table { height: 1fr; min-height: 8; }
-    #activity { height: 10; }
+    #activity { min-height: 10; height: auto; }
     .note { color: #a4b7cd; margin-bottom: 1; }
     """
 
@@ -138,7 +140,7 @@ class RepoCacheApp(App):
                 yield DataTable(id="proposal-table", cursor_type="row", zebra_stripes=True)
                 yield Static("Select a proposal, then press Y/Y to review or N/N to reject. U undoes the last decision. Review never publishes routes.", id="proposal-detail", classes="panel")
             with TabPane("✚ DAYGNOSTICS", id="diagnostics"):
-                yield Static("Local checks — configuration is not changed.", classes="note")
+                yield Static(MANAGED_NGINX_NOTE, classes="note")
                 yield DataTable(id="health-table", cursor_type="row", zebra_stripes=True)
                 yield Static("For external DNS/TLS checks: repocache health --deep", classes="panel")
         yield Footer()
@@ -232,20 +234,24 @@ class RepoCacheApp(App):
             for value in (m["requests"], m["hit"], m["miss"], m.get("bypass"), m["errors_5xx"])
         )
         self.query_one("#kpi-nginx", Static).update(safe_markup(
-            f"[dim]NGINX SERVICE[/dim]\n[bold {'green' if status == 'active' else 'yellow'}]{escape(status.upper())}[/]\n[dim]systemd[/dim]"))
+            f"[dim]VENDOR NGINX[/dim]\n[bold {'green' if status == 'active' else 'yellow'}]"
+            f"{escape(status.upper())}[/]\n[dim]nginx.service\nManaged: unverified[/dim]"))
         self.query_one("#kpi-hit", Static).update(safe_markup(
             f"[dim]CACHE HIT · {self.period_labels[self.period_index]}[/dim]\n[bold cyan]{pct if pct is not None else 'N/A'}{'%' if pct is not None else ''}[/]\n[dim]requests with cache_status[/dim]"))
         self.query_one("#kpi-requests", Static).update(safe_markup(
             f"[dim]REQUESTS · SAMPLE[/dim]\n[bold #75bfff]{requests}[/]\n[dim]log NDJSON[/dim]"))
         self.query_one("#kpi-repos", Static).update(safe_markup(
             f"[dim]REPOSITORIES[/dim]\n[bold #65e2c3]{len(data['repos']) if data['nginx_config_readable'] else 'N/A'}[/]\n[dim]locations proxy_pass[/dim]"))
+        disk_path = diagnostic_value(disk.get("path", self.settings.cache_dir))
+        info = Text("CACHE FILESYSTEM\n", style="bold cyan")
+        info.append(disk_path + "\n")
         if disk["ok"]:
-            info = f"[bold cyan]CACHE DISK[/bold cyan]\n{human_bytes(disk['used'])} / {human_bytes(disk['total'])}\n"
-            info += f"Usage: {disk['percent']}%\n"
-            info += "[dim]Entire filesystem, not just cache files[/dim]"
+            info.append(f"{human_bytes(disk['used'])} / {human_bytes(disk['total'])} · {disk['percent']}% used")
         else:
-            info = "[yellow]Disk unavailable[/yellow]\n" + escape(str(disk.get("reason", "")))
-        self.query_one("#disk", Static).update(safe_markup(info))
+            info.append("Unavailable", style="yellow")
+            if disk.get("reason"):
+                info.append(f" · {diagnostic_value(disk['reason'])}")
+        self.query_one("#disk", Static).update(info)
         cache_info = (f"[bold cyan]CACHE STATISTICS[/bold cyan]\n"
                       f"HIT: {hit}  |  MISS: {miss}  |  BYPASS: {bypass}\n"
                       f"HTTP 5xx: {errors}\n"
@@ -259,8 +265,8 @@ class RepoCacheApp(App):
         title = f"REQUESTS/{granularity} · UTC · {self.period_labels[self.period_index]} · {scope}"
         if not m["available"]:
             title += "  — N/A (no samples)"
-        self.query_one("#requests-title", Static).update(title)
-        self.query_one("#metric-title", Static).update(title)
+        self.query_one("#requests-title", Static).update(Text(title))
+        self.query_one("#metric-title", Static).update(Text(title))
         metric_info = (f"[bold cyan]METRICS · Last {self.period_labels[self.period_index]} · {escape(scope)}[/]\n"
                        f"Requests (sample): {requests}    "
                        f"HIT rate: {str(m['hit_rate']) + '%' if m['hit_rate'] is not None else 'N/A'}\n"
@@ -270,30 +276,33 @@ class RepoCacheApp(App):
                        f"Average duration*: {str(m['avg_request_ms']) + ' ms' if m['avg_request_ms'] is not None else 'N/A'}\n"
                        "[dim]* Only fields present in the log[/dim]")
         self.query_one("#metric-info", Static).update(safe_markup(metric_info))
+        log_path = diagnostic_value(m.get("source", self.settings.metrics_log))
         period_note = ("[bold]Observed time range[/bold]\n" +
+                       f"Log sample: {escape(log_path)}\n" +
                        f"First record: {escape(m['first_seen'] or 'N/A')}\n"
                        f"Last record: {escape(m['last_seen'] or 'N/A')}\n"
                        f"Sample quality: {escape(m.get('coverage', 'unknown'))}\n" +
                        f"[dim]{escape(m['detail'])}[/dim]" +
                        ("\n[yellow]Log sample was truncated.[/yellow]" if m["truncated"] else ""))
         self.query_one("#metric-details", Static).update(safe_markup(period_note))
-        output = Text("RECENT REQUESTS · JSON log\n", style="bold cyan")
+        output = Text("RECENT REQUESTS · LOG SAMPLE\n", style="bold cyan")
+        output.append(diagnostic_value(self.settings.metrics_log) + "\n", style="dim")
         for item in activity:
             output.append("".join(ch for ch in item if ch.isprintable()) + "\n", style="dim white")
         if len(activity) == 0:
             output.append("No log entries", style="yellow")
         self.query_one("#activity", Static).update(output)
         rows = self.query_one("#repo-table", DataTable)
+        source = diagnostic_discovery(self.settings, data["nginx_config_source"])
         if data["nginx_config_readable"]:
-            source = data["nginx_config_source"]
-            validation = "validated configuration" if data["nginx_config_validated"] else "configuration read (syntax not validated)"
-            extra = " · some files unreadable" if data["nginx_config_partial"] else ""
+            validation = "syntax validated" if data["nginx_config_validated"] else "syntax unverified"
+            extra = " · partial" if data["nginx_config_partial"] else ""
             note = f"Source: {source} · {validation}{extra}. {len(data['repos'])} proxy_pass routes found."
             if not data["repos"]:
                 note += " Check whether NGINX uses locations, maps or dynamic upstreams."
         else:
-            note = "Configuration unavailable (read permissions or nginx -T). Run sudo repocache repos list."
-        self.query_one("#repo-note", Static).update(note)
+            note = f"Configuration unavailable. Source: {source}."
+        self.query_one("#repo-note", Static).update(Text(note))
         if data["repos"] != self._all_repos:
             previous = {item["path"]: item["upstream"] for item in self._all_repos}
             self._probe_results = {path: result for path, result in self._probe_results.items()
@@ -311,10 +320,11 @@ class RepoCacheApp(App):
             diagnostic_table.clear()
             for item in diagnostics["checks"]:
                 color = "green" if item["result"] == "OK" else ("red" if item["result"] == "FAIL" else "yellow")
-                diagnostic_table.add_row(Text(item["name"]), Text(item["result"], style=color), Text(item["detail"]))
+                name, detail = diagnostic_check_text(item, self.settings)
+                diagnostic_table.add_row(Text(name), Text(item["result"], style=color), Text(detail))
         mode = (f"AUTO {self.refresh_intervals[self.refresh_interval_index]}s"
                 if self.refresh_enabled else "MANUAL")
-        self.sub_title = f"{status.upper()} · {mode} · updated at {datetime.now().astimezone().strftime('%H:%M:%S')} · P: period"
+        self.sub_title = f"Vendor NGINX: {status.upper()} · {mode} · updated at {datetime.now().astimezone().strftime('%H:%M:%S')} · P: period"
 
     def _selected(self) -> Dict[str, str] | None:
         return next((item for item in self._all_repos
@@ -326,12 +336,13 @@ class RepoCacheApp(App):
             return
         info = Text("REPOSITORY  ", style="bold cyan")
         info.append(selected["name"] + "\n")
-        info.append("Configured: yes    NGINX validation: " +
+        info.append("Discovered route    NGINX syntax: " +
                     ("validated" if self._latest.get("nginx_config_validated")
                      else "not verified") + "\n")
         info.append("Location: " + selected["path"] + "\n")
         info.append("Upstream: " + selected["upstream"] + "\n")
-        info.append("Discovery: " + str(self._latest.get("nginx_config_source", "unknown")) + "\n")
+        source = diagnostic_discovery(self.settings, self._latest.get("nginx_config_source", "unknown"))
+        info.append("Discovery: " + source + "\n")
         info.append("Press F to show filtered metrics for this repository.\n")
         info.append("Recently active (24h log sample): " +
                     self._repo_activity.get(selected["path"], "unknown") + "\n")
@@ -421,7 +432,7 @@ class RepoCacheApp(App):
 
     def _update_refresh_subtitle(self) -> None:
         mode = (f"AUTO {self.refresh_intervals[self.refresh_interval_index]}s" if self.refresh_enabled else "MANUAL")
-        self.sub_title = f"{self._latest.get('service', 'N/A').upper()} · {mode} · P: period"
+        self.sub_title = f"Vendor NGINX: {self._latest.get('service', 'N/A').upper()} · {mode} · P: period"
 
     def _refresh_submissions(self) -> None:
         table = self.query_one("#proposal-table", DataTable)
