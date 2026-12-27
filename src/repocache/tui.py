@@ -22,7 +22,8 @@ from textual.widgets import DataTable, Footer, Header, Sparkline, Static, Tabbed
 from repocache.rendering import safe_markup
 from repocache.submissions import SubmissionQueue, SubmissionError
 from repocache.cli import (
-    MANAGED_NGINX_NOTE, diagnostic_check_text, diagnostic_discovery, diagnostic_value, human_bytes,
+    MANAGED_NGINX_NOTE, diagnostic_check_text, diagnostic_discovery, diagnostic_disk,
+    diagnostic_value, human_bytes,
 )
 from repocache.core import (
     Settings, _tail_bytes, disk_status, health, metrics, probe_upstream, service_status, snapshot, timestamp,
@@ -242,16 +243,20 @@ class RepoCacheApp(App):
             f"[dim]REQUESTS · SAMPLE[/dim]\n[bold #75bfff]{requests}[/]\n[dim]log NDJSON[/dim]"))
         self.query_one("#kpi-repos", Static).update(safe_markup(
             f"[dim]REPOSITORIES[/dim]\n[bold #65e2c3]{len(data['repos']) if data['nginx_config_readable'] else 'N/A'}[/]\n[dim]locations proxy_pass[/dim]"))
-        disk_path = diagnostic_value(disk.get("path", self.settings.cache_dir))
+        panel = self.query_one("#disk", Static)
         info = Text("CACHE FILESYSTEM\n", style="bold cyan")
-        info.append(disk_path + "\n")
         if disk["ok"]:
-            info.append(f"{human_bytes(disk['used'])} / {human_bytes(disk['total'])} · {disk['percent']}% used")
+            info.append(diagnostic_disk(disk))
         else:
             info.append("Unavailable", style="yellow")
             if disk.get("reason"):
                 info.append(f" · {diagnostic_value(disk['reason'])}")
-        self.query_one("#disk", Static).update(info)
+        path = Text("Path: " + diagnostic_value(disk.get("path", self.settings.cache_dir)))
+        if panel.size.width:
+            path.truncate(panel.size.width, overflow="ellipsis")
+        info.append("\n")
+        info.append(path)
+        panel.update(info)
         cache_info = (f"[bold cyan]CACHE STATISTICS[/bold cyan]\n"
                       f"HIT: {hit}  |  MISS: {miss}  |  BYPASS: {bypass}\n"
                       f"HTTP 5xx: {errors}\n"
