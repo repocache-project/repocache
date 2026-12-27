@@ -20,6 +20,7 @@ import secrets
 import stat
 import socket
 import ssl
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -650,18 +651,111 @@ def _fallback_check(repos: list[dict]) -> dict:
     }
 
 
+# The standalone client cannot import the server resolver. Keep the same
+# bounded worker pattern, with a fixed interpreter and no inherited inputs.
+_DIAGNOSTIC_DNS = """
+import json, socket, sys
+host, port = json.load(sys.stdin)
+answers = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+if not 1 <= len(answers) <= 32:
+    sys.exit(1)
+json.dump([record[4] for record in answers], sys.stdout)
+"""
+
+
+def _remaining(deadline: float) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError
+    return left
+
+
+def _diagnostic_addresses(host: str, port: int, deadline: float) -> list:
+    # Never spawn a privileged resolver. In this case libc can outlast the
+    # budget, but a late response must still fail before any connection.
+    if (os.geteuid() == 0 or os.geteuid() != os.getuid()
+            or os.getegid() == 0 or os.getegid() != os.getgid()
+            or 0 in os.getgroups()):
+        answers = [r[4] for r in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
+    else:
+        _remaining(deadline)
+        with subprocess.Popen(
+            ["/usr/bin/python3", "-ISB", "-c", _DIAGNOSTIC_DNS],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            close_fds=True, cwd="/", env={"LC_ALL": "C"}, start_new_session=True,
+        ) as proc:
+            try:
+                reply, _ = proc.communicate(
+                    json.dumps([host, port]).encode("ascii"), timeout=_remaining(deadline))
+            finally:
+                # The context manager waits, so kill before leaving on timeout.
+                if proc.returncode is None:
+                    proc.kill()
+        if proc.returncode or len(reply) > 16384:
+            raise OSError
+        answers = json.loads(reply)
+        if not isinstance(answers, list) or len(answers) > 32:
+            raise OSError
+    if not answers:
+        raise OSError
+
+    # Only numeric endpoints for the configured port may reach connect().
+    addresses = []
+    for address in answers:
+        if (not isinstance(address, (list, tuple)) or len(address) not in (2, 4)
+                or type(address[1]) is not int or address[1] != port
+                or not isinstance(address[0], str)):
+            raise OSError
+        if len(address) == 4 and (
+                type(address[2]) is not int or address[2] != 0
+                or type(address[3]) is not int or not 0 <= address[3] <= 0xFFFFFFFF):
+            raise OSError
+        family = socket.AF_INET if len(address) == 2 else socket.AF_INET6
+        socket.inet_pton(family, address[0])
+        addresses.append((family, tuple(address)))
+    _remaining(deadline)
+    return addresses
+
+
+def _diagnostic_tls(host: str, addresses: list, deadline: float) -> None:
+    for index, (family, address) in enumerate(addresses):
+        _remaining(deadline)
+        try:
+            sock = socket.socket(family, socket.SOCK_STREAM)
+        except OSError:
+            continue
+        with sock:
+            try:
+                # Share the remaining TCP wait among untried addresses.
+                # A quick refusal leaves its unused time for the next one.
+                sock.settimeout(_remaining(deadline) / (len(addresses) - index))
+                sock.connect(address)
+            except OSError:
+                continue
+            # As before, only TCP failures can advance to another address.
+            # A TLS failure is final. Always verify the original authority.
+            _remaining(deadline)
+            context = ssl.create_default_context()
+            with context.wrap_socket(sock, server_hostname=host,
+                                     do_handshake_on_connect=False) as tls:
+                tls.settimeout(_remaining(deadline))
+                tls.do_handshake()
+                _remaining(deadline)
+                return
+    raise OSError
+
+
 def _connectivity(server: str) -> list[dict]:
     p = urlsplit(server)
     host, port = p.hostname or "", p.port or 443
+    deadline = time.monotonic() + 4
     try:
-        socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError:
+        addresses = _diagnostic_addresses(host, port, deadline)
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
         return [{"name": "dns", "ok": False, "detail": "DNS resolution failed"}]
     checks = [{"name": "dns", "ok": True, "detail": "Resolved"}]
     try:
-        with socket.create_connection((host, port), timeout=4) as sock:
-            with ssl.create_default_context().wrap_socket(sock, server_hostname=host):
-                pass
+        _diagnostic_tls(host, addresses, deadline)
         checks.append({"name": "https", "ok": True, "detail": "TLS and certificate valid"})
     except OSError:
         checks.append({"name": "https", "ok": False, "detail": "TLS connection failed"})

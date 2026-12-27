@@ -48,6 +48,31 @@ The current implementation intentionally does **not**:
 The catalog cache origin is compared against the configured server using HTTPS scheme, host and effective port, rather than just the hostname. A different port or plaintext HTTP is not an equivalent REPOCACHE server.
 
 
+## Connectivity during `repocache-client check`
+
+The required connectivity diagnostic uses its existing four-second timeout
+once across DNS, TCP attempts in resolver order and the verified TLS handshake.
+Each TCP attempt gets an equal share of the time remaining for untried
+addresses. After a successful connection, TLS can use the remaining time.
+The probe resolves the configured host once, connects to numeric
+addresses and verifies the certificate against the original host. A TLS
+failure ends the probe. Connection failure or an expired budget returns
+`REQUIRED_CHECK_FAILED` (exit 1), retains local inventory and skips the
+advisory catalog.
+
+Ordinary users run the lookup in a disposable, isolated system Python process
+with a clean environment and closed inherited descriptors. The resolver accepts
+up to 32 address records and a 16 KiB reply. A failed or timed-out worker
+fails the diagnostic. For root, group zero or mismatched real and effective
+identities, the client retains in-process lookup to avoid launching a privileged
+worker. A blocked system resolver in that path can still delay return. Late
+answers are discarded in both paths.
+
+The budget bounds network waits. Process startup, cleanup, local trust-store
+loading and scheduling can add latency. Inventory and the separate advisory
+catalog request are outside this budget. APT/DNF fallback and its timeout
+policy are unchanged.
+
 ## Read-only diagnostic fallback honesty
 
 The optional fallback check in repocache-client check is a diagnostic, not

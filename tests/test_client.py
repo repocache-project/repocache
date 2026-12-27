@@ -4,6 +4,9 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+import socket
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, call
 
 import pytest
 
@@ -91,6 +94,176 @@ def test_check_preserves_configuration_even_with_catalog(monkeypatch, host, caps
     assert fallback["required"] is False
     assert "NOT VERIFIED" in fallback["detail"]
     assert {str(p): p.read_bytes() for p in host.rglob("*") if p.is_file()} == before
+
+
+@pytest.fixture
+def diagnostic(monkeypatch):
+    # Keep both the clock and the identity local to the imported client.
+    clock = SimpleNamespace(now=10.0)
+    monkeypatch.setattr(client, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(client, "os", SimpleNamespace(
+        getuid=lambda: 1001, geteuid=lambda: 1001, getgid=lambda: 1001,
+        getegid=lambda: 1001, getgroups=lambda: []))
+    monkeypatch.setattr(client.socket, "getaddrinfo", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(client.socket, "socket", Mock(side_effect=AssertionError))
+    clock.worker = MagicMock(returncode=0)
+    clock.worker.__enter__.return_value = clock.worker
+    monkeypatch.setattr(client.subprocess, "Popen", Mock(return_value=clock.worker))
+    return clock
+
+
+def test_dns_timeout_skips_catalog_and_preserves_sources(
+        diagnostic, host, capsys, monkeypatch):
+    def start(argv, **kwargs):
+        assert argv == ["/usr/bin/python3", "-ISB", "-c", client._DIAGNOSTIC_DNS]
+        assert kwargs["cwd"] == "/" and kwargs["env"] == {"LC_ALL": "C"}
+        assert kwargs["close_fds"] and kwargs["start_new_session"]
+        assert kwargs["stdin"] == kwargs["stdout"] == client.subprocess.PIPE
+        assert kwargs["stderr"] == client.subprocess.DEVNULL
+        diagnostic.now += 0.5
+        return diagnostic.worker
+
+    def blocked(request, *, timeout):
+        assert json.loads(request) == ["cache.example.org", 443]
+        assert timeout == 3.5
+        raise client.subprocess.TimeoutExpired("resolver", timeout, output=b"sensitive diagnostic")
+
+    client.subprocess.Popen.side_effect = start
+    diagnostic.worker.returncode = None
+    diagnostic.worker.communicate.side_effect = blocked
+    monkeypatch.setattr(client, "_catalog", Mock(side_effect=AssertionError))
+    before = {p: p.read_bytes() for p in host.rglob("*") if p.is_file()}
+    assert client.run(["--server", SERVER, "--json", "check"], root=host) == 1
+    diagnostic.worker.kill.assert_called_once()
+    diagnostic.worker.__exit__.assert_called_once()
+    data = capsys.readouterr()
+    assert not data.err and "sensitive" not in data.out
+    report = json.loads(data.out)
+    assert report["error"]["code"] == "REQUIRED_CHECK_FAILED"
+    assert report["checks"][0] == {
+        "name": "dns", "ok": False, "detail": "DNS resolution failed"}
+    assert report["checks"][1]["detail"] == "Skipped"
+    assert report["repositories"]
+    assert {p: p.read_bytes() for p in host.rglob("*") if p.is_file()} == before
+
+
+@pytest.mark.parametrize("reply", [
+    b"invalid", b"[]", b'[["cache.example.org",443]]', b'[["192.0.2.1",444]]',
+    b'[["::1",443,0,true]]', json.dumps([["192.0.2.1", 443]] * 33).encode(),
+])
+def test_bad_resolver_reply_stops_before_connect(reply, diagnostic):
+    diagnostic.worker.communicate.return_value = (reply, None)
+    assert client._connectivity(SERVER)[0]["ok"] is False
+
+
+@pytest.mark.parametrize("privileged", [True, False])
+def test_late_dns_answer_is_rejected(diagnostic, privileged):
+    def late(*args, **kwargs):
+        diagnostic.now += 4
+        addr = ("192.0.2.1", 443)
+        if privileged:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", addr)]
+        return json.dumps([addr]).encode(), None
+
+    if privileged:
+        client.os.geteuid = client.os.getuid = lambda: 0
+        client.socket.getaddrinfo.side_effect = late
+    else:
+        diagnostic.worker.communicate.side_effect = late
+    assert client._connectivity(SERVER)[0]["ok"] is False
+    assert client.subprocess.Popen.called is not privileged
+
+
+@pytest.mark.parametrize("result", [
+    "success", "connect-expired", "timeout", "late", "untrusted",
+])
+def test_one_budget_for_dns_addresses_and_tls(monkeypatch, diagnostic, result):
+    first, second = ("2001:db8::1", 8443, 0, 0), ("192.0.2.1", 8443)
+
+    def resolve(request, *, timeout):
+        assert timeout == 4
+        assert json.loads(request) == ["cache.example.org", 8443]
+        diagnostic.now += 0.5
+        return json.dumps([first, second, first]).encode(), None
+
+    def unavailable(address):
+        diagnostic.now += 3.5 if result == "connect-expired" else 1
+        raise OSError
+
+    def connected(address):
+        diagnostic.now += 0.5
+
+    def handshake():
+        if result == "timeout":
+            raise TimeoutError
+        if result == "untrusted":
+            raise client.ssl.SSLCertVerificationError
+        if result == "late":
+            diagnostic.now += 2.5
+
+    diagnostic.worker.communicate.side_effect = resolve
+    ipv6, ipv4, tls = MagicMock(), MagicMock(), MagicMock()
+    ipv6.connect.side_effect = unavailable
+    ipv4.connect.side_effect = connected
+    client.socket.socket.side_effect = [ipv6, ipv4]
+    context = Mock()
+    context.wrap_socket.return_value = tls
+    tls.__enter__.return_value = tls
+    tls.do_handshake.side_effect = handshake
+    monkeypatch.setattr(client.ssl, "create_default_context", Mock(return_value=context))
+
+    dns, https = client._connectivity(SERVER + ":8443")
+    assert dns["ok"] and https["ok"] == (result == "success")
+    client.subprocess.Popen.assert_called_once()
+    diagnostic.worker.communicate.assert_called_once()
+    diagnostic.worker.kill.assert_not_called()
+    ipv6.settimeout.assert_called_once_with(3.5 / 3)
+    ipv6.connect.assert_called_once_with(first)
+    ipv6.__exit__.assert_called_once()
+    if result == "connect-expired":
+        client.socket.socket.assert_called_once_with(socket.AF_INET6, socket.SOCK_STREAM)
+        context.wrap_socket.assert_not_called()
+        return
+    assert client.socket.socket.call_args_list == [
+        call(socket.AF_INET6, socket.SOCK_STREAM), call(socket.AF_INET, socket.SOCK_STREAM)]
+    ipv4.settimeout.assert_called_once_with(2.5 / 2)
+    ipv4.connect.assert_called_once_with(second)
+    client.ssl.create_default_context.assert_called_once_with()
+    context.wrap_socket.assert_called_once_with(
+        ipv4, server_hostname="cache.example.org", do_handshake_on_connect=False)
+    tls.settimeout.assert_called_once_with(2.0)
+    tls.do_handshake.assert_called_once()
+    tls.__exit__.assert_called_once()
+    ipv4.__exit__.assert_called_once()
+
+
+def test_first_tcp_timeout_leaves_time_for_second_address_and_tls(monkeypatch, diagnostic):
+    addresses = [("2001:db8::1", 443, 0, 0), ("192.0.2.1", 443)]
+    diagnostic.worker.communicate.return_value = (json.dumps(addresses).encode(), None)
+    ipv6, ipv4, tls = MagicMock(), MagicMock(), MagicMock()
+    client.socket.socket.side_effect = [ipv6, ipv4]
+
+    def blackhole(address):
+        diagnostic.now += ipv6.settimeout.call_args.args[0]
+        raise TimeoutError
+
+    def reachable(address):
+        diagnostic.now += 0.25
+
+    ipv6.connect.side_effect = blackhole
+    ipv4.connect.side_effect = reachable
+    context = MagicMock()
+    context.wrap_socket.return_value.__enter__.return_value = tls
+    monkeypatch.setattr(client.ssl, "create_default_context", Mock(return_value=context))
+
+    dns, https = client._connectivity(SERVER)
+    assert dns["ok"] and https["ok"]
+    ipv6.connect.assert_called_once_with(addresses[0])
+    ipv6.settimeout.assert_called_once_with(2.0)
+    ipv4.connect.assert_called_once_with(addresses[1])
+    ipv4.settimeout.assert_called_once_with(2.0)
+    tls.settimeout.assert_called_once_with(1.75)
+    tls.do_handshake.assert_called_once()
 
 
 def test_missing_catalog_is_only_a_warning(monkeypatch, host, capsys):
