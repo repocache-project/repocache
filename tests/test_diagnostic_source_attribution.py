@@ -13,10 +13,10 @@ from repocache import cli, core, tui
 
 
 @pytest.fixture
-def observations(monkeypatch, tmp_path):
+def observations(monkeypatch, tmp_path, request):
     monkeypatch.chdir(tmp_path)
     config = core.Settings(
-        cache_dir=Path("cache[bold]"),
+        cache_dir=Path(getattr(request, "param", "cache[bold]")),
         metrics_log=Path("metrics[bold].json"),
         nginx_bin="fixture[bold]-nginx",
         nginx_conf=Path("nginx[bold].conf"),
@@ -37,7 +37,8 @@ def observations(monkeypatch, tmp_path):
         }) + "\n")
 
     calls = []
-    state = {"vendor": "inactive", "dump_ok": True, "syntax_ok": True}
+    state = {"vendor": "inactive", "dump_ok": True, "syntax_ok": True,
+             "usage": (1024, 1024, 0), "disk_calls": 0}
 
     def command(argv, timeout):
         calls.append(tuple(argv))
@@ -57,7 +58,10 @@ def observations(monkeypatch, tmp_path):
 
     def disk_usage(path):
         assert path == config.cache_dir
-        return core.shutil._ntuple_diskusage(1024, 1024, 0)
+        state["disk_calls"] += 1
+        if state["usage"] is None:
+            raise OSError("disk unavailable")
+        return core.shutil._ntuple_diskusage(*state["usage"])
 
     write_record()
     monkeypatch.setattr(cli, "settings", lambda: config)
@@ -96,11 +100,50 @@ def test_status_labels_vendor_and_preserves_wire_report(observations, vendor, ow
         assert expected in text.stdout
         assert "Managed NGINX observation: unverified" in text.stdout
         assert "Cache filesystem" in text.stdout and "cache[bold]" in text.stdout
+        assert "Free: 0.0 B" in text.stdout
         assert "Log sample source" in text.stdout and "metrics[bold].json" in text.stdout
         assert "fixture[bold]-nginx -T" in text.stdout
         assert config.nginx_conf.name not in text.stdout
         assert "SYNTHETIC_SECRET" not in text.stdout
         assert calls == [(config.nginx_bin, "-T"), ("systemctl", "is-active", "nginx")] * 2
+
+
+def test_missing_free_measurement_is_not_inferred():
+    summary = cli.diagnostic_disk({"used": 700, "total": 1000, "percent": 70})
+    assert "Free: N/A" in summary
+
+
+@pytest.mark.parametrize("args", [["status"], ["system", "status"], ["cache", "stats"]])
+def test_filesystem_reports_measured_free_space_and_recovers(observations, args):
+    config, state, calls, _ = observations
+    runner = CliRunner()
+    stats = args == ["cache", "stats"]
+    for usage, expected in [
+        ((0, 0, 0), "Free: 0.0 B"),
+        (None, "disk unavailable" if stats else "N/A"),
+        ((1000, 700, 200), "Free: 200.0 B"),
+    ]:
+        state.update(usage=usage, disk_calls=0)
+        calls.clear()
+        text = runner.invoke(cli.app, args)
+        wire = runner.invoke(cli.app, [*args, "--json"])
+        assert text.exit_code == (1 if stats and usage is None else 0)
+        assert wire.exit_code == 0
+        assert config.cache_dir.name in text.stdout and expected in text.stdout
+        assert "None%" not in text.stdout
+        assert state["disk_calls"] == 2
+        assert calls == ([] if stats else [(config.nginx_bin, "-T"), ("systemctl", "is-active", "nginx")] * 2)
+        report = json.loads(wire.stdout)
+        disk = report if stats else report["disk"]
+        assert disk["free"] == (usage[2] if usage else None)
+        if usage is None:
+            assert "Free: 0.0 B" not in text.stdout
+            assert any("Cache filesystem" in line and expected in line for line in text.stdout.splitlines())
+        elif usage[0]:
+            assert "Used: 700.0 B (70.0%)" in text.stdout and "Total: 1000.0 B" in text.stdout
+            assert "300.0 B" not in text.stdout
+        else:
+            assert disk["percent"] is None
 
 
 def test_discovery_rendering_uses_selected_executable_fallback_or_dump(observations, monkeypatch):
@@ -214,6 +257,28 @@ def test_log_source_and_unavailable_empty_partial_or_zero(observations):
     assert calls == []
 
 
+@pytest.mark.parametrize("observations", ["cache[bold]".ljust(200, "x")], indirect=True)
+def test_tui_long_cache_path_keeps_measurements_on_screen(observations):
+    from html import unescape
+    import re
+
+    _, state, _, _ = observations
+    state["usage"] = (1000, 700, 200)
+
+    async def exercise():
+        app = tui.RepoCacheApp(auto_refresh=False)
+        async with app.run_test(size=(80, 32)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            screen = unescape(app.export_screenshot()).replace("\xa0", " ")
+            assert "Used: 700.0 B (70.0%)" in screen
+            assert "Total: 1000.0 B" in screen
+            assert "Free: 200.0 B" in screen
+            assert re.search(r"Path: cache\[bold\]x+…", screen)
+
+    asyncio.run(exercise())
+
+
 def test_tui_fresh_and_cached_attribution(observations):
     from textual.widgets import DataTable, Static
 
@@ -228,6 +293,14 @@ def test_tui_fresh_and_cached_attribution(observations):
             def rendered(widget):
                 return str(app.query_one(widget, Static).render())
 
+            def disk_panel():
+                panel = app.query_one("#disk", Static)
+                assert panel.content_region.bottom <= app.size.height
+                return "\n".join(panel.render_line(y).text for y in range(panel.size.height))
+
+            await pilot.pause()
+            assert "Free: 0.0 B" in disk_panel()
+            assert state["disk_calls"] == 2  # snapshot and health
             assert "INACTIVE" in rendered("#kpi-nginx")
             assert "nginx.service" in rendered("#kpi-nginx")
             assert "Managed: unverified" in rendered("#kpi-nginx")
@@ -249,16 +322,29 @@ def test_tui_fresh_and_cached_attribution(observations):
 
             calls.clear()
             state["vendor"] = None
+            state["usage"] = None
             config.metrics_log.unlink()
             app.poll()
             await app.workers.wait_for_complete()
             await pilot.pause()
             assert "UNKNOWN" in rendered("#kpi-nginx")
+            assert "Unavailable" in disk_panel() and "Free: 0.0 B" not in disk_panel()
+            assert state["disk_calls"] == 3
             assert "Managed: unverified" in rendered("#kpi-nginx")
             assert "Cannot access the metrics log" in rendered("#activity")
             assert "HIT: N/A" in rendered("#metric-info")
             assert config.nginx_conf.name in rendered("#repo-note")
             assert config.metrics_log.name in rendered("#metric-details")
             assert calls == [("systemctl", "is-active", "nginx")]
+
+            for usage, expected in [((0, 0, 0), "Free: 0.0 B"), ((1000, 700, 200), "Free: 200.0 B")]:
+                state["usage"] = usage
+                app.poll()
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                assert expected in disk_panel() and "None%" not in disk_panel()
+                assert config.cache_dir.name in disk_panel()
+            assert state["disk_calls"] == 5
+            assert calls == [("systemctl", "is-active", "nginx")] * 3
 
     asyncio.run(exercise())
