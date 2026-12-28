@@ -202,6 +202,15 @@ def diagnostic_value(value: object) -> str:
     return "".join(char if char.isprintable() else "�" for char in str(value))
 
 
+def diagnostic_disk(disk: Dict[str, Any]) -> str:
+    """Report available space directly because the filesystem may reserve blocks."""
+    percent = disk.get("percent")
+    suffix = f" ({percent}%)" if percent is not None else ""
+    return (f"Used: {human_bytes(disk.get('used'))}{suffix}\n"
+            f"Total: {human_bytes(disk.get('total'))}\n"
+            f"Free: {human_bytes(disk.get('free'))}")
+
+
 def nginx_default_context(config: Settings, flag: str) -> str:
     return f"{diagnostic_value(config.nginx_bin)} {flag} (executable's default context)"
 
@@ -257,7 +266,7 @@ def show_status(ctx: typer.Context, json_output: bool = typer.Option(False, "--j
     table.add_row(VENDOR_NGINX_LABEL, indicator(report["service"]))
     table.add_row("Proxy repositories", str(len(report["repos"])) if report["nginx_config_readable"] else "N/A (discovery unavailable)")
     disk = report["disk"]
-    table.add_row("Cache filesystem", f"{human_bytes(disk['used'])} / {human_bytes(disk['total'])}" if disk["ok"] else "N/A")
+    table.add_row("Cache filesystem", diagnostic_disk(disk) if disk["ok"] else "N/A")
     table.add_row("Cache path", Text(diagnostic_value(disk.get("path", config.cache_dir))))
     m = report["metrics"]
     table.add_row("Requests (24h sample)", str(m["requests"]) if m["requests"] is not None else "N/A")
@@ -363,9 +372,8 @@ def cache_stats(ctx: typer.Context, json_output: bool = typer.Option(False, "--j
         console.print(Text(f"Cache filesystem at {path}: {diagnostic_value(data.get('reason', 'Unavailable'))}",
                            style="red"))
         raise typer.Exit(1)
-    used, total = human_bytes(data["used"]), human_bytes(data["total"])
     body = Text(path + "\n", style="cyan")
-    body.append(f"{used} of {total} used ({data['percent']}%)\n")
+    body.append(diagnostic_disk(data) + "\n")
     body.append(data["note"], style="dim")
     console.print(Panel(body, title="Cache filesystem", border_style="cyan"))
 

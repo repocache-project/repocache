@@ -97,6 +97,13 @@ an explicit compatibility callback. This **intentional transitional exception**
 to object-only-help is documented and regression-tested until the deprecated
 spellings can be retired under the project's release policy.
 
+The text views of `system status`, `status`, `cache stats` and the dashboard
+show used, total and free space for the filesystem containing the cache path.
+Free space comes from the filesystem because reserved blocks can make it
+smaller than total minus used. A measured zero appears as `0.0 B`. Missing
+measurements show as unavailable or `N/A`, and the usage percentage is
+omitted when capacity is zero. JSON byte counts are unchanged.
+
 This stage does not add or remove any NGINX, APT/DNF, signed update or server
 repository mutation capability. The exact common numeric exit-code registry
 and versioned JSON envelopes are a separate integration dependency; payloads
