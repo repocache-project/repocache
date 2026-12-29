@@ -23,7 +23,7 @@ from repocache.rendering import safe_markup
 from repocache.submissions import SubmissionQueue, SubmissionError
 from repocache.cli import (
     MANAGED_NGINX_NOTE, diagnostic_check_text, diagnostic_discovery, diagnostic_disk,
-    diagnostic_value, human_bytes,
+    diagnostic_value, hit_body_estimate, human_bytes,
 )
 from repocache.core import (
     Settings, _tail_bytes, disk_status, health, metrics, probe_upstream, service_status, snapshot, timestamp,
@@ -75,7 +75,7 @@ class RepoCacheApp(App):
     #proposal-table { height: 1fr; min-height: 8; background: #101e30; }
     #repo-note { min-height: 3; height: auto; }
     #repo-detail { height: 10; }
-    #metric-info { height: 10; }
+    #metric-info { min-height: 10; height: auto; }
     #metric-details { min-height: 8; height: auto; }
     #health-table { height: 1fr; min-height: 8; }
     #activity { min-height: 10; height: auto; }
@@ -278,6 +278,7 @@ class RepoCacheApp(App):
                        f"HIT: {hit}    MISS: {miss}    BYPASS: {bypass}\n"
                        f"5xx: {errors}    "
                        f"Bytes served*: {human_bytes(m['bytes_sent']) if m['available'] else 'N/A'}\n"
+                       f"Estimated HIT body: {hit_body_estimate(m)}\n"
                        f"Average duration*: {str(m['avg_request_ms']) + ' ms' if m['avg_request_ms'] is not None else 'N/A'}\n"
                        "[dim]* Only fields present in the log[/dim]")
         self.query_one("#metric-info", Static).update(safe_markup(metric_info))

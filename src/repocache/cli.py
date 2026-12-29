@@ -152,6 +152,11 @@ def human_bytes(value: Any) -> str:
     return "N/A"
 
 
+def hit_body_estimate(report: Dict[str, Any]) -> str:
+    size = human_bytes(report.get("estimated_hit_body_bytes"))
+    return f"{size} (qualifying rows: {report.get('hit_body_observed', 0)})"
+
+
 def indicator(value: str) -> Text:
     color = "green" if value in {"OK", "active"} else ("red" if value in {"FAIL", "failed"} else "yellow")
     return Text(value, style=f"bold {color}")
@@ -274,6 +279,7 @@ def show_status(ctx: typer.Context, json_output: bool = typer.Option(False, "--j
     m = report["metrics"]
     table.add_row("Requests (24h sample)", str(m["requests"]) if m["requests"] is not None else "N/A")
     table.add_row("Cache HIT (24h sample)", f"{m['hit_rate']}%" if m["hit_rate"] is not None else "N/A")
+    table.add_row("Est. HIT body (24h sample)", hit_body_estimate(m))
     table.add_row("Log sample source", Text(diagnostic_value(m.get("source", config.metrics_log))))
     discovery = diagnostic_discovery(config, report["nginx_config_source"])
     validation = "" if report["nginx_config_validated"] else " · syntax unverified"
@@ -423,6 +429,7 @@ def show_metrics(ctx: typer.Context, period: str = typer.Option("24h", "--period
                          ("HIT rate", f"{data['hit_rate']}%" if data["hit_rate"] is not None else "N/A"),
                          ("HTTP 5xx", str(data["errors_5xx"]) if data["errors_5xx"] is not None else "N/A"),
                          ("Bytes served (when recorded)", human_bytes(data["bytes_sent"])),
+                         ("Estimated HIT body", hit_body_estimate(data)),
                          ("Average request time", f"{data['avg_request_ms']} ms" if data["avg_request_ms"] is not None else "N/A")]:
         table.add_row(label, value)
     console.print(table)

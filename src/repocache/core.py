@@ -415,6 +415,7 @@ def metrics(settings: Settings, hours: int = 24, repo: Optional[str] = None,
             "available": False, "requests": None, "hit": None, "miss": None, "bypass": None,
             "cache_observed": 0, "hit_rate": None, "errors_5xx": None,
             "bytes_sent": None, "bytes_observed": 0, "statuses_observed": 0,
+            "estimated_hit_body_bytes": None, "hit_body_observed": 0,
             "avg_request_ms": None, "series": [], "series_unit": "day" if hours > 24 else "hour",
             "first_seen": None, "last_seen": None, "truncated": False,
             "ignored_records": 0, "coverage": "unavailable", "history_files_read": 0,
@@ -440,6 +441,7 @@ def metrics(settings: Settings, hours: int = 24, repo: Optional[str] = None,
     daily: Counter = Counter()
     durations: List[float] = []
     bytes_total = 0
+    hit_body_bytes = 0
     errors_5xx = 0
     for line in lines:
         try:
@@ -482,6 +484,14 @@ def metrics(settings: Settings, hours: int = 24, repo: Optional[str] = None,
         if cache in {"HIT", "MISS", "BYPASS", "EXPIRED", "STALE", "UPDATING", "REVALIDATED"}:
             base["cache_observed"] += 1
             statuses[cache] += 1
+            # Only the explicit body field excludes headers. Count comparable
+            # responses to distinguish a measured zero from missing data.
+            if code == 200:
+                body_size = _integer_measurement(record.get("body_bytes_sent"), 18)
+                if body_size is not None:
+                    base["hit_body_observed"] += 1
+                    if cache == "HIT":
+                        hit_body_bytes += body_size
         size = _integer_measurement(
             _first(record, "body_bytes_sent", "bytes_sent", "response_bytes"), 18,
         )
@@ -497,6 +507,8 @@ def metrics(settings: Settings, hours: int = 24, repo: Optional[str] = None,
         base["first_seen"] = min(times).isoformat()
         base["last_seen"] = max(times).isoformat()
         base["bytes_sent"] = bytes_total if base["bytes_observed"] else None
+        if base["hit_body_observed"]:
+            base["estimated_hit_body_bytes"] = hit_body_bytes
         if base["statuses_observed"]:
             base["errors_5xx"] = errors_5xx
         if base["cache_observed"]:
