@@ -11,9 +11,9 @@ the pre-existing key path and the ordered cache/upstream base URLs.
 
 With the repository under disposable HTTPS origins, the test invokes
 stock AlmaLinux 10 DNF5 against the exact compiled configuration and
-exercises four explicit availability transitions: preferred REPOCACHE
-cache, unavailable cache with healthy upstream, recovered cache and both
-endpoints unavailable. For every successful phase the native manager
+exercises cache preference, fallback after HTTP 503, HTTP 404 or a
+stalled connection, recovery and simultaneous endpoint failure.
+For every successful phase the native manager
 downloads a synthetic RPM (without installing it), asserts identical
 SHA-256 bytes and requires a positive signature verdict from RPM using
 an **isolated temporary RPM database** containing only the ephemeral
@@ -27,6 +27,24 @@ No secret key, installed host RPMDB, production source or system package
 is modified. The only test root-side writes are disposable key material
 under a unique CI-specific path and transient package-manager state,
 cleaned up after the run.
+
+## Package endpoint evidence for APT and DNF
+
+The two HTTPS servers expose identical artifacts. After each successful
+metadata phase the compiled-source probe records both response-log offsets
+before starting the native download. It requires a GET with status 200 for
+the exact DEB or RPM path on the cache during preference and recovery, or
+on the upstream during all three fallback phases. A successful GET for
+that same path on the other endpoint makes the result ambiguous and fails
+the probe. Failed attempts at the unavailable cache are allowed.
+
+A response entry records the status at header time. The probe pairs that
+observation with the native command result and the downloaded file's digest,
+plus the independent RPM signature check. Metadata, HEAD, partial responses
+and earlier downloads cannot establish the expected full response. The
+both-failed phase requires metadata failure and performs no download.
+These observations concern endpoint selection. They do not measure wire
+bytes, prove a cache HIT or exercise a deployed RepoCache server.
 
 ## Limits
 
