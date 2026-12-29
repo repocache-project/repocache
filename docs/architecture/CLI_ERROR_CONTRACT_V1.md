@@ -32,6 +32,27 @@ The new versioned envelope is an **intentional one-time compatibility migration*
 | `3` | Client `check`: enabled repository configuration invalid while required connectivity checks passed | Preserved approved client-specific diagnostic distinction; not a universal batch failure |
 | `75` | Signed updater transaction busy/locked | Preserve existing retryable semantics |
 
+The existing read-only server commands `update check` and `update list` use
+discovery-specific exit codes. A successful discovery exits 0 for both
+`up-to-date` and `update-available`. This does not verify assets or authorize
+installation. The JSON report keeps `performed: false`, the original status,
+release fields and any null values. On failure it also reports `ok: false`
+and a structured error. Text errors go to stderr.
+
+| Exit | Discovery status | JSON error code |
+| --- | --- | --- |
+| 2 | `authentication-required` | `AUTHENTICATION_REQUIRED` |
+| 3 | `offline` | `OFFLINE` |
+| 4 | `invalid-release` | `OPERATION_FAILED` |
+| 5 | `error` | `OPERATION_FAILED` |
+
+A local installation refusal before discovery retains direct CLI exit 1.
+It reports `OPERATION_FAILED` with `performed: false` and omits unavailable
+release fields. The installed launcher's own recovery checks are separate.
+
+These codes are specific to discovery. Update installation keeps its existing
+verification and refusal behavior.
+
 No other numeric status is assigned to planned commands by this version. A new command must choose from the established meanings; if additional categories are essential, amend the registry with explicit version/compatibility review rather than inventing a number. **The same number is not sufficient to classify an error**: scripts should use `error.code` together with the process return code. In particular, status 2 contains intentionally retained legacy update refusals, not only argument errors.
 
 ## Minimum stable symbolic codes

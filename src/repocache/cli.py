@@ -120,7 +120,7 @@ def settings() -> Settings:
     return Settings()
 
 
-def emit_json(data: Dict[str, Any]) -> None:
+def emit_json(data: Dict[str, Any], *, compact: bool = False) -> None:
     """Add v1 fields without discarding the operation's established fields."""
     result = {"schema_version": 1, **data}
     result.setdefault("ok", not bool(result.get("error")))
@@ -135,7 +135,10 @@ def emit_json(data: Dict[str, Any]) -> None:
                 "message": str(error) if error is not None
                 else "Operation reported a required failure.",
             }
-    print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+    if compact:
+        print(json.dumps(result, ensure_ascii=False, separators=(",", ":"), default=str))
+    else:
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
 
 
 def human_bytes(value: Any) -> str:
@@ -785,37 +788,51 @@ def config_show(ctx: typer.Context) -> None:
 
 
 
-def _update_exit(result: Dict[str, Any]) -> None:
-    """0=discovery succeeded, 2=authentication, 3=offline, 4=invalid, 5=error."""
-    codes = {"authentication-required": 2, "offline": 3,
-             "invalid-release": 4, "error": 5}
-    if result["status"] in codes:
-        raise typer.Exit(codes[result["status"]])
+def _discover_updates(as_json: bool, *, list_all: bool) -> Optional[Dict[str, Any]]:
+    """Return a successful report for text rendering. Handle JSON and refusals here."""
+    from repocache import updater
+
+    try:
+        result = updater.list_versions() if list_all else updater.check()
+    except updater.UpdateError:
+        message = "Cannot verify the local installation. Check the installed manifest and version."
+        if as_json:
+            emit_json({"ok": False, "performed": False, "error": message}, compact=not list_all)
+        else:
+            typer.echo(message, err=True)
+        raise typer.Exit(1)
+
+    status = result["status"]
+    code = {"up-to-date": 0, "update-available": 0, "authentication-required": 2,
+            "offline": 3, "invalid-release": 4, "error": 5}.get(status, 5)
+    if as_json:
+        report = {**result, "ok": code == 0}
+        if code:
+            report["error"] = result["message"]
+        emit_json(report, compact=not list_all)
+    elif code:
+        typer.echo(f"{status} · {result['message']}", err=True)
+    if code:
+        raise typer.Exit(code)
+    return None if as_json else result
 
 
 @update_app.command("check")
 def update_check(ctx: typer.Context, json_output: bool = typer.Option(False, "--json")) -> None:
-    """Check installed versus latest verified stable GitHub release (read-only)."""
-    from repocache.updater import check
-    result = check()
-    if _json_enabled(ctx, json_output):
-        print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
-    else:
+    """Compare the installed version with published stable release metadata (read-only)."""
+    result = _discover_updates(_json_enabled(ctx, json_output), list_all=False)
+    if result is not None:
         console.print(Text(
             f"Installed: {result['installed_version']} · Latest: {result['latest_version'] or 'unknown'}"
             f" · {result['status']} · {result['message']}"
         ))
-    _update_exit(result)
 
 
 @update_app.command("list")
 def update_list(ctx: typer.Context, json_output: bool = typer.Option(False, "--json")) -> None:
     """List published stable release assets and conservative compatibility."""
-    from repocache.updater import list_versions
-    result = list_versions()
-    if _json_enabled(ctx, json_output):
-        emit_json(result)
-    else:
+    result = _discover_updates(_json_enabled(ctx, json_output), list_all=True)
+    if result is not None:
         if result["releases"]:
             table = Table(title="◈ REPOCACHE · GitHub Releases")
             table.add_column("Version")
@@ -831,7 +848,6 @@ def update_list(ctx: typer.Context, json_output: bool = typer.Option(False, "--j
             console.print(Text(result["status"] + " · " + result["message"], style="yellow"))
         if not any(x["installed"] for x in result["releases"]):
             console.print("Installed locally: " + result["installed_version"] + " (not in discoverable releases)")
-    _update_exit(result)
 
 
 @update_app.callback(invoke_without_command=True)

@@ -485,3 +485,111 @@ def test_updater_remains_single_source_for_signature_and_recovery():
     assert "apply(version=version" in backend_source
     assert "subprocess" not in adapter_source
     assert "subprocess" not in backend_source
+
+
+@pytest.mark.parametrize("command", ["check", "list"])
+@pytest.mark.parametrize("status,exit_code,error_code", [
+    ("up-to-date", 0, None),
+    ("update-available", 0, None),
+    ("authentication-required", 2, "AUTHENTICATION_REQUIRED"),
+    ("offline", 3, "OFFLINE"),
+    ("invalid-release", 4, "OPERATION_FAILED"),
+    ("empty-history", 4, "OPERATION_FAILED"),
+    ("error", 5, "OPERATION_FAILED"),
+])
+def test_discovery_channels_and_status(monkeypatch, command, status, exit_code, error_code):
+    """Run real read-only reports, replacing only installed state and discovery."""
+    calls = []
+
+    def discover(token_file=None):
+        calls.append(token_file)
+        if status == "empty-history":
+            return []
+        if exit_code:
+            raise releases.DiscoveryError(status, "Discovery unavailable")
+        version = "1.1.0" if status == "update-available" else "1.0.0"
+        return [{"version": version, "tag": "v" + version, "url": "https://example.invalid/",
+                 "compatibility": "unknown", "compatibility_reason": "Unverified",
+                 "eligible": False}]
+
+    monkeypatch.setattr(updater, "_installed", lambda: {"version": "1.0.0"})
+    monkeypatch.setattr(updater, "apply", lambda **kw: pytest.fail("unexpected installation"))
+    monkeypatch.setattr(releases, "discover", discover)
+    expected = releases.report("1.0.0", list_all=command == "list")
+    assert expected["status"] == ("invalid-release" if status == "empty-history" else status)
+    calls.clear()
+    runner = CliRunner()
+    for argv in (["--json", "update", command], ["update", command, "--json"]):
+        result = runner.invoke(cli.app, argv)
+        assert result.exit_code == exit_code, result.output
+        assert not result.stderr
+        document = json.loads(result.stdout)
+        assert document.pop("schema_version") == 1
+        assert document.pop("ok") is (exit_code == 0)
+        if error_code:
+            assert document.pop("error") == {"code": error_code, "message": expected["message"]}
+            assert document["update_available"] is None
+        assert document == expected
+        if command == "check":
+            assert len(result.stdout.splitlines()) == 1
+    text = runner.invoke(cli.app, ["update", command])
+    assert text.exit_code == exit_code
+    if exit_code:
+        assert not text.stdout
+        assert expected["message"] in text.stderr and expected["status"] in text.stderr
+    else:
+        assert text.stdout and not text.stderr
+    assert calls == [None] * 3
+
+
+@pytest.mark.parametrize("command", ["check", "list"])
+@pytest.mark.parametrize("fault", ["symlink", "corrupt", "digest", "profile", "missing", "legacy"])
+def test_discovery_refuses_unsafe_installation(monkeypatch, tmp_path, command, fault):
+    manifest = tmp_path / "installed.json"
+    current = tmp_path / "current"
+    legacy = tmp_path / "legacy"
+    monkeypatch.setattr(updater, "MANIFEST", manifest)
+    monkeypatch.setattr(updater, "CURRENT", current)
+    monkeypatch.setattr(updater, "LEGACY", legacy)
+    if fault == "symlink":
+        manifest.symlink_to(tmp_path / "missing-target")
+    elif fault == "corrupt":
+        manifest.write_bytes(b"private-data")
+    elif fault == "missing":
+        current.mkdir()
+    elif fault == "legacy":
+        legacy.touch()
+    else:
+        state = {"version": "1.0.0", "source_digest": "a" * 64}
+        if fault == "digest":
+            state["source_digest"] = "bad"
+        else:
+            state["dependency_profile"] = "unsupported"
+        manifest.write_text(json.dumps(state), encoding="utf-8")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Unsafe installed state reached an external operation")
+
+    for module, name in [(updater, "apply"), (updater, "update_transaction"),
+                         (updater.subprocess, "run"), (releases, "discover")]:
+        monkeypatch.setattr(module, name, forbidden)
+
+    def snapshot():
+        return {p.name: p.readlink() if p.is_symlink() else None if p.is_dir() else p.read_bytes()
+                for p in tmp_path.iterdir()}
+
+    before = snapshot()
+    runner = CliRunner()
+    for argv in (["--json", "update", command], ["update", command, "--json"]):
+        result = runner.invoke(cli.app, argv)
+        assert result.exit_code == 1
+        assert not result.stderr
+        doc = json.loads(result.stdout)
+        assert doc["schema_version"] == 1 and doc["ok"] is False
+        assert doc["performed"] is False and doc["error"]["code"] == "OPERATION_FAILED"
+        assert "installed_version" not in doc and "latest_version" not in doc
+        assert str(tmp_path) not in result.stdout and "private-data" not in result.stdout
+    text = runner.invoke(cli.app, ["update", command])
+    assert text.exit_code == 1 and not text.stdout
+    assert doc["error"]["message"] in text.stderr and "private-data" not in text.stderr
+    assert snapshot() == before
