@@ -66,6 +66,8 @@ unavailable values as `N/A`.
 | `requests` | Number of valid timestamped requests in the selected sample and route, or `null` when none were observed. |
 | `hit`, `miss`, `bypass` | Counts among requests with recognized cache statuses, or `null` when no cache status was observed. A measured zero means that outcome did not occur among the recognized statuses. |
 | `errors_5xx` | Count among requests with valid HTTP statuses, or `null` when no HTTP status was observed. A measured zero means none of those statuses was 5xx. |
+| `hit_body_observed` | Number of rows with HTTP 200, a recognized cache outcome and a valid `body_bytes_sent` together. Includes eligible rows of every recognized outcome. |
+| `estimated_hit_body_bytes` | Sum of `body_bytes_sent` for direct HITs among those rows, or `null` if no rows qualify. |
 
 `available` means at least one valid request was observed. Each optional
 measurement can still be unavailable. `cache_observed`, `statuses_observed`
@@ -94,6 +96,35 @@ including MISS, BYPASS, EXPIRED, STALE, UPDATING and REVALIDATED. This
 is **not** byte-efficiency. Bytes and latency are sampled only where the
 corresponding fields are present. UTC windows are aligned to the current
 instant; day charts have partial boundary days.
+
+### Provisional estimate of payload reuse
+
+The CLI and TUI show the estimated HIT body volume and qualifying row
+count. Compare that count with sample requests to see how much of the
+selected window and route contributed. JSON reports exact integer bytes.
+Text rounds to one decimal place in B or binary multiples. An observed
+zero means qualifying rows contributed no direct HIT bytes, including
+when the only qualifying requests were misses. No qualifying rows gives
+`N/A`, even if other fields such as the HIT count are available.
+
+Only the explicit response body field qualifies, as legacy byte totals
+can include headers. It must be a nonnegative integer of up to 18 digits
+or an equivalent decimal string. Partial content (206), redirects, errors
+and 304 responses are excluded. MISS, BYPASS, EXPIRED, STALE, UPDATING
+and REVALIDATED count towards qualifying HTTP 200 rows with a measured
+body but add no HIT bytes. A REVALIDATED label alone cannot establish
+a matched upstream 304. BYPASS is observed at the server. Direct client
+fallback outside the server remains unobserved.
+
+For example, a 1,024-byte HIT and a 256-byte REVALIDATED response, both
+HTTP 200, yield 1,280 bytes served and an estimated 1,024 HIT body bytes
+across two qualifying rows. Treat the estimate as potential bandwidth
+savings only if each HIT would otherwise require the same body from the
+origin. Compression, interrupted transfers and upstream activity can
+invalidate that assumption. Measuring actual savings requires separate
+upstream request and byte counters and a comparable baseline. OQ-005
+remains open. Each refresh recomputes the sample from retained log files,
+including after restart. Missing history is never extrapolated.
 
 ## Deployment, retention and follow-up acceptance
 

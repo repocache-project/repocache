@@ -239,3 +239,66 @@ def test_window_boundaries_do_not_invent_out_of_range_samples(tmp_path, hours):
     result = metrics(settings, hours=hours, now=NOW, repo="/debian/")
     assert result["requests"] == 1
     assert result["series_unit"] == ("hour" if hours <= 24 else "day")
+
+
+def test_hit_body_estimate_counts_joint_observations_and_only_sums_hits(tmp_path):
+    large = 2**53 + 1
+    outcomes = ("MISS", "BYPASS", "EXPIRED", "STALE", "UPDATING", "REVALIDATED")
+    rows = [_record(status="200", body_bytes_sent=str(large)),
+            _record(body_bytes_sent=7)]
+    rows.extend(_record(cache=outcome, body_bytes_sent=size)
+                for size, outcome in enumerate(outcomes, 10))
+    result = metrics(_write(tmp_path, rows), now=NOW)
+    assert result["hit_body_observed"] == 8
+    assert result["estimated_hit_body_bytes"] == large + 7
+    assert result["hit_rate"] == 25.0
+    assert result["bytes_sent"] == large + 7 + sum(range(10, 16))
+
+
+@pytest.mark.parametrize("cache,size", [("HIT", "0"), ("MISS", 100), ("REVALIDATED", 500)])
+def test_hit_body_estimate_distinguishes_observed_zero(tmp_path, cache, size):
+    result = metrics(_write(tmp_path, [_record(cache=cache, body_bytes_sent=size)]), now=NOW)
+    assert result["hit_body_observed"] == 1
+    assert result["estimated_hit_body_bytes"] == 0
+
+
+def test_hit_body_estimate_requires_valid_fields_on_the_same_record(tmp_path):
+    rows = [_record(status=value) for value in (None, True, 200.0, 204, 206, 304, 500)]
+    rows.extend(_record(cache=value) for value in (None, "UNKNOWN"))
+    rows.extend(_record(body_bytes_sent=value) for value in
+                (None, True, -1, 1.5, "12.5", "1_000", "9" * 19))
+    for alias in ("bytes_sent", "response_bytes"):
+        legacy = _record(**{alias: 100})
+        del legacy["body_bytes_sent"]
+        rows.append(legacy)
+    result = metrics(_write(tmp_path, rows), now=NOW)
+    assert result["available"] is True
+    assert result["bytes_observed"] > 0 and result["hit"] > 0
+    assert result["hit_body_observed"] == 0
+    assert result["estimated_hit_body_bytes"] is None
+
+
+def test_hit_body_estimate_respects_route_window_and_partial_rotations(tmp_path):
+    settings = _write(tmp_path, [
+        _record(repocache_repository="/debian/", body_bytes_sent=30),
+        _record(repocache_repository="/alma/", body_bytes_sent=70),
+        _record("/debian/a", cache="BYPASS", body_bytes_sent=90),
+        _record("/debian/b", when="2026-10-16T00:00:00Z", body_bytes_sent=120),
+        _record("/debian/c", body_bytes_sent=None),
+    ])
+    (tmp_path / "metrics.jsonl.1").write_text(
+        json.dumps(_record("/debian/d", body_bytes_sent=10)) + "\nmalformed\n")
+    for route, observed, estimate in [(None, 4, 110), ("debian", 3, 40), ("alma", 1, 70)]:
+        result = metrics(settings, repo=route, hours=24, now=NOW)
+        assert result["coverage"] == "partial"
+        assert result["hit_body_observed"] == observed
+        assert result["estimated_hit_body_bytes"] == estimate
+
+
+def test_hit_body_estimate_unavailable_without_a_sample(tmp_path):
+    settings = Settings(metrics_log=tmp_path / "absent")
+    for result in (metrics(settings, now=NOW),
+                   metrics(_write(tmp_path, [_record()]), repo="../unsafe", now=NOW),
+                   metrics(_write(tmp_path, []), now=NOW)):
+        assert result["hit_body_observed"] == 0
+        assert result["estimated_hit_body_bytes"] is None
