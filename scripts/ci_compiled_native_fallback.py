@@ -66,6 +66,23 @@ def _assert_compiled_tls_refusal(
         raise RuntimeError("COMPILED_NATIVE_TLS_FOREIGN_CA_NOT_REFUSED")
 
 
+def _assert_package_route(
+    phase: str, path: str, cache: list[tuple[str, str, int]],
+    upstream: list[tuple[str, str, int]],
+) -> None:
+    """Pair the verified download with a full response on the expected endpoint."""
+    if phase in ("preferred", "recovery"):
+        expected, other = cache, upstream
+    elif phase in ("fallback", "missing-fallback", "timeout-fallback"):
+        expected, other = upstream, cache
+    else:
+        raise RuntimeError("COMPILED_NATIVE_PACKAGE_ROUTE: unexpected phase")
+    if (("GET", path, 200) not in expected
+            or any(method == "GET" and url == path and 200 <= status < 300
+                   for method, url, status in other)):
+        raise RuntimeError("COMPILED_NATIVE_PACKAGE_ROUTE: " + phase)
+
+
 def smoke(manager: str):
     _checked_container()
     with tempfile.TemporaryDirectory(prefix="repocache-compiled-native-ci-") as work:
@@ -77,6 +94,7 @@ def smoke(manager: str):
         rpmdb = None
         if manager == "apt":
             key = fixture.apt_repository(base, package_transfer=True)
+            package_path = "/repo/pool/main/r/repocache-ci-probe/repocache-ci-probe_0.0.1_all.deb"
             installed_key = Path("/etc/apt/keyrings") / ("repocache-ci-" + ident + ".gpg")
         else:
             # The compiler-generated DNF source must also prove a REAL
@@ -86,6 +104,7 @@ def smoke(manager: str):
             key, signed_rpm_file, signed_rpm_bytes, rpmdb = (
                 signed_rpm._signed_fixture(base)
             )
+            package_path = "/repo/" + signed_rpm._RPM_NAME
             installed_key = Path("/etc/pki/rpm-gpg") / ("repocache-ci-" + ident + ".asc")
         assert key is not None
         _create_unique(installed_key, key.read_bytes())
@@ -166,6 +185,9 @@ def smoke(manager: str):
                                        (manager, phase, run.stdout[-6500:]))
                 if primary_mode == "stalled" and cache.stall_deadline_elapsed:
                     raise RuntimeError("Cache ended the stall before the client fell back")
+                # Exclude metadata probes and package responses from earlier phases.
+                cache_start = len(cache.responses)
+                upstream_start = len(upstream.responses)
                 if manager == "apt" and phase != "both-failed":
                     # Verify a real signed-metadata-to-package hash chain.
                     download = base / ("download-" + phase)
@@ -176,7 +198,7 @@ def smoke(manager: str):
                     package = subprocess.run(
                         command, cwd=download, text=True, stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT, timeout=120)
-                    source_deb = base / "www/repo/pool/main/r/repocache-ci-probe/repocache-ci-probe_0.0.1_all.deb"
+                    source_deb = base / "www" / package_path.lstrip("/")
                     fetched = download / source_deb.name
                     if (package.returncode != 0 or not fetched.exists()
                             or hashlib.sha256(fetched.read_bytes()).digest() !=
@@ -207,6 +229,13 @@ def smoke(manager: str):
                             + " same_bytes=" + str(rpm_checksum_ok)
                             + " dnf_exit=" + str(received.returncode)
                         )
+                if phase != "both-failed":
+                    _assert_package_route(phase, package_path, cache.responses[cache_start:],
+                                          upstream.responses[upstream_start:])
+                    print("compiled-%s %s package GET 200 via %s" %
+                          (manager, phase, "cache" if primary_mode == "healthy" else "upstream"),
+                          flush=True)
+                if manager == "dnf" and phase != "both-failed":
                     print(
                         "PASS: compiler-generated DNF fallback transferred "
                         "RPM with identical SHA256 and independently trusted "
