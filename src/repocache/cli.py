@@ -646,6 +646,20 @@ def _read_server_install_request(
                    status=2, local_json=json_output)
 
 
+def _show_zone_targets(candidate: dict) -> None:
+    from repocache.server_install_v1 import active_zone_targets
+
+    count, default, total = active_zone_targets(candidate)
+    console.print(f"Active zones in file: {count}")
+    console.print(f"Default per zone: {default} bytes")
+    console.print(f"Combined target: {total} bytes")
+    if total > default:
+        console.print("WARNING: Combined target exceeds the per-zone default.")
+        console.print("Check available space and the free-space reserve before activation.")
+    console.print("Targets exclude omitted repositories and retained data.")
+    console.print("NGINX applies limits asynchronously. Disk usage can exceed the target.")
+
+
 @config_app.command("validate")
 def config_validate(
     ctx: typer.Context,
@@ -668,6 +682,7 @@ def config_validate(
     else:
         console.print("Validated server-install v1 input (read-only; no activation).")
         console.print(f"Repositories: {summary['repository_count']}")
+        _show_zone_targets(candidate)
         console.print("No NGINX configuration, service or catalog has been changed.")
 
 
@@ -710,6 +725,7 @@ def deployment_preflight(
         emit_json(result)
     else:
         console.print("Read-only deployment preflight (no installation or activation).")
+        _show_zone_targets(candidate)
         for item in guidance:
             console.print(
                 f"{item['status']} [{item['code']}]: {item['guidance']}"

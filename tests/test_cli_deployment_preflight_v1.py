@@ -185,3 +185,18 @@ def test_read_only_existing_validation_output_unchanged():
     assert data["status"] == "VALIDATION_ONLY"
     assert data["ok"] is True
     assert data["authorizes_installation"] is False
+
+
+def test_text_preflight_shows_zone_targets_without_granting_install(monkeypatch, tmp_path):
+    monkeypatch.setattr(host, "inspect_deployment_host", lambda document, intent: _report())
+    doc = json.loads(EXAMPLE.read_text())
+    for repo in doc["repositories"]:
+        repo["desired_state"] = "active"
+        repo.pop("cache_overrides")
+    path = tmp_path / "preflight.json"
+    path.write_text(json.dumps(doc))
+    result = RUNNER.invoke(cli.app, ["deployment", "preflight", "--file", str(path)])
+    assert result.exit_code == 1, result.output
+    assert "Combined target: 21474836480 bytes" in result.stdout
+    assert "WARNING" in result.stdout
+    assert "PREFLIGHT_NOT_READY" in result.stderr

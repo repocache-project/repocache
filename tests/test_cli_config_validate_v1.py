@@ -145,3 +145,45 @@ def test_config_object_help_does_not_read_a_file_or_start_nginx(monkeypatch):
     result = RUNNER.invoke(cli.app, ["config", "--help"])
     assert result.exit_code == 0, result.output
     assert "validate" in result.output
+
+
+@pytest.mark.parametrize("active,default,overrides,total,warn", [
+    (0, 100, [{"max_size_bytes": 900}, {}], 0, False),
+    (1, 100, [{"inactive_seconds": 5}, {"max_size_bytes": 900}], 100, False),
+    (1, 100, [{"max_size_bytes": 101}, {}], 101, True),
+    (2, 10737418240, [{}, {}], 21474836480, True),
+    (2, 100, [{"max_size_bytes": 25}, {"max_size_bytes": 75}], 100, False),
+    (2, 100, [{"max_size_bytes": 25}, {"inactive_seconds": 5}], 125, True),
+    (2, 2**63 - 1, [{}, {}], 2**64 - 2, True),
+])
+def test_zone_targets_match_actual_rendering(tmp_path, active, default, overrides, total, warn):
+    import re
+    from repocache.server_nginx_repository_bundle_v1 import render_repository_nginx_bundle_candidate
+
+    document = json.loads(EXAMPLE.read_text())
+    document["deployment"]["cache_policy"]["global"]["max_size_bytes"] = default
+    document["repositories"][1]["id"] = "almalinux-baseos"
+    pins = {}
+    for index, repo in enumerate(document["repositories"]):
+        repo["cache_overrides"] = overrides[index]
+        if index < active:
+            repo["desired_state"] = "active"
+            pins[repo["id"]] = {"mirror.example.invalid": ["8.8.8.8"]}
+    rendered = render_repository_nginx_bundle_candidate(
+        document, expected_state_generation=0, candidate_pins_by_repository=pins,
+        ca_bundle_path="/etc/ssl/certs/ca-certificates.crt",
+    )
+    sizes = re.findall(r" max_size=([0-9]+) ", rendered["http_upstream_fragment"])
+    assert len(sizes) == active and sum(map(int, sizes)) == total
+    path = tmp_path / "input.json"
+    path.write_text(json.dumps(document))
+    result = RUNNER.invoke(cli.app, ["config", "validate", "--file", str(path)])
+    assert result.exit_code == 0, result.output
+    assert f"Active zones in file: {active}" in result.stdout
+    assert f"Default per zone: {default} bytes" in result.stdout
+    assert f"Combined target: {total} bytes" in result.stdout
+    assert ("WARNING" in result.stdout) == warn
+    assert "omitted repositories" in result.stdout
+    assert "mirror.example.invalid" not in result.output
+    assert json.loads(path.read_text()) == document
+    assert "WARNING" not in _invoke(path).output
