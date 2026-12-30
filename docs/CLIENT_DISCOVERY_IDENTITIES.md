@@ -11,13 +11,19 @@ This change introduces *deterministic, opaque discovery IDs* as an input
 for read-only selection:
 
 ```console
+repocache-client repos list
 repocache-client repos list --json
 repocache-client repos sync --json
 repocache-client repos sync --repo apt-0123456789abcdef01234567 --json
 repocache-client repos sync --repo apt-0123456789abcdef01234567 --repo dnf-fedcba9876543210fedcba98
 ```
 
-The IDs in these examples are **illustrative**, not real inventory entries.
+The IDs in these examples are illustrative. In text mode, each row of
+`repos list` (alias `repo ls`) and `repos sync` ends with `ID` followed by
+the discovery ID. Copy the full final token into `repos sync --repo ID` to
+preview one source. A `[disabled]` source stays skipped. Resolve duplicate
+sources marked `[ambiguous]` before targeting their shared ID. For scripts,
+use the existing `id`, `enabled` and `identity_conflict` fields in JSON.
 
 - APT `.list` identifiers derive from the relative file path, source kind
   (`deb`/`deb-src`), sanitized URI, suite, components and architecture

@@ -885,7 +885,7 @@ def _send_submission(server: str, payload: dict, credential: Path) -> dict:
         raise RemoteSubmissionError("Invalid submission response", "SUBMISSION_REJECTED") from None
 
 
-def _output(data: dict, json_mode: bool) -> None:
+def _output(data: dict, json_mode: bool, *, show_ids: bool = False) -> None:
     if json_mode:
         document = {"schema_version": 1, "ok": True, **data}
         print(json.dumps(document, indent=2))
@@ -896,8 +896,18 @@ def _output(data: dict, json_mode: bool) -> None:
         plan = repo.get("plan")
         detail = (plan["status"] + " (" + plan["reason"] + ")"
                   if plan else repo.get("support", repo["route"]))
-        print(repo["name"] + " " + detail +
-              " " + ", ".join(repo.get("urls", [])))
+        row = repo["name"] + " " + detail + " " + ", ".join(repo.get("urls", []))
+        # Keep terminal controls in local section names and URLs from
+        # obscuring another row or its copyable discovery ID.
+        if not row.isprintable():
+            row = ascii(row)
+        if show_ids and repo.get("id"):
+            if not repo.get("enabled", True):
+                row += "  [disabled]"
+            if repo.get("identity_conflict"):
+                row += "  [ambiguous]"
+            row += "  ID " + repo["id"]
+        print(row)
     if "note" in data:
         print(data["note"])
 
@@ -1023,7 +1033,8 @@ def run(argv: list[str] | None = None, root: Path = Path("/")) -> int:
             _output(result, args.json)
             return code
         if args.action in {"list", "ls"}:
-            _output({"os": distro, "server": server, "repositories": repos}, args.json)
+            _output({"os": distro, "server": server, "repositories": repos},
+                    args.json, show_ids=True)
             return 0
         if args.action == "submit":
             payload = _payload(distro, repos, server)
@@ -1050,7 +1061,7 @@ def run(argv: list[str] | None = None, root: Path = Path("/")) -> int:
             plan = _sync_plan(selected, catalog)
             _output({"server": server, **plan,
                      "note": "DRY RUN: advisory only; native fallback and trust not verified. "
-                             "No APT/DNF configuration was changed."}, args.json)
+                             "No APT/DNF configuration was changed."}, args.json, show_ids=True)
             return 0
         raise ClientError("Unknown command")
     except RemoteSubmissionError as exc:

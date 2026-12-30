@@ -186,3 +186,75 @@ def test_private_urls_never_enter_discovery_id(host):
     assert one["id"] == two["id"]
     assert "alice" not in one["id"] and "token123" not in one["id"]
     assert one["requires_auth_review"] and two["requires_auth_review"]
+
+
+def test_text_inventory_selects_exact_apt_and_dnf_plans(monkeypatch, host, capsys):
+    before = _snapshot(host)
+    calls = []
+    monkeypatch.setattr(client, "_catalog", lambda server: calls.append(server) or CATALOG)
+    args = ["--server", SERVER]
+    assert client.run([*args, "repos", "list"], root=host) == 0
+    listing = capsys.readouterr().out
+    assert client.run(["repo", "ls", *args], root=host) == 0
+    assert capsys.readouterr().out == listing
+    assert client.run([*args, "repos", "list", "--json"], root=host) == 0
+    inventory = json.loads(capsys.readouterr().out)["repositories"]
+    assert calls == []
+
+    ids = {}
+    for row, repo in zip(listing.splitlines(), inventory, strict=True):
+        assert row.startswith(repo["name"] + " ")
+        identity = row.rsplit(" ID ", 1)[-1]
+        assert identity == repo["id"]
+        assert ("[disabled]" in row) is (not repo["enabled"])
+        assert "[ambiguous]" not in row
+        if repo["enabled"]:
+            ids.setdefault(repo["type"], identity)
+    assert set(ids) == {"apt-list", "apt-deb822", "dnf"}
+
+    for identity in ids.values():
+        assert client.run([*args, "repos", "sync", "--repo", identity], root=host) == 0
+        plan = capsys.readouterr().out.splitlines()
+        assert len(plan) == 2 and plan[0].endswith(" ID " + identity)
+        assert "candidate" in plan[0] and "DRY RUN" in plan[1]
+    disabled = next(repo["id"] for repo in inventory if not repo["enabled"])
+    assert client.run([*args, "repos", "sync", "--repo", disabled], root=host) == 0
+    skipped = capsys.readouterr().out.splitlines()[0]
+    assert "skipped" in skipped and skipped.endswith("[disabled]  ID " + disabled)
+    assert calls == [SERVER] * 4
+    assert _snapshot(host) == before
+
+
+def test_text_duplicate_ids_are_marked_and_refused_offline(monkeypatch, host, capsys):
+    entry = "deb https://deb.debian.org/debian trixie main\n"
+    (host / "etc/apt/sources.list").write_text(entry * 2)
+    before = _snapshot(host)
+    monkeypatch.setattr(client, "_catalog", lambda *_: pytest.fail("unexpected catalog read"))
+    args = ["--server", SERVER, "repos"]
+    assert client.run([*args, "list"], root=host) == 0
+    rows = [row for row in capsys.readouterr().out.splitlines() if "[ambiguous]" in row]
+    assert len(rows) == 2
+    identity = rows[0].rsplit(" ID ", 1)[-1]
+    assert rows[1].endswith(" ID " + identity)
+    assert client.run([*args, "sync", "--repo", identity], root=host) == 2
+    assert "Ambiguous repository ID" in capsys.readouterr().err
+    assert _snapshot(host) == before
+
+
+def test_text_selection_excludes_credentials_and_terminal_controls(monkeypatch, host, capsys):
+    (host / "etc/yum.repos.d/repositories.repo").write_text(
+        "[core\x1b[2J]\nbaseurl=https://alice:secret@rpm.example.org/linux/?token=hidden\n"
+    )
+    before = _snapshot(host)
+    monkeypatch.setattr(client, "_catalog", lambda _: CATALOG)
+    args = ["--server", SERVER, "repos"]
+    assert client.run([*args, "list"], root=host) == 0
+    listing = capsys.readouterr().out
+    identity = next(row.rsplit(" ID ", 1)[-1] for row in listing.splitlines()
+                    if "rpm.example.org" in row)
+    assert client.run([*args, "sync", "--repo", identity], root=host) == 0
+    plan = capsys.readouterr().out
+    assert "blocked" in plan and "credentials-or-parameterized-url" in plan
+    for secret in ("alice", "secret", "token=", "hidden", "\x1b"):
+        assert secret not in listing + plan
+    assert _snapshot(host) == before
