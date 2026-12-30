@@ -50,8 +50,28 @@ host execution and requires the explicit disposable Docker intent marker.
 7. Terminate the private NGINX process and local TLS origin; the CI container
    and all keys, sources, package caches and artefacts are destroyed.
 
-Both matrix jobs must complete SUCCESS, alongside project Python/security CI
-and the nine strict required checks on the exact tested HEAD.
+## Measuring package reuse
+
+Run step 4 twice before the independent HTTP probes and twice more after
+switching the same route to cache-off in step 6, before tampering. Each
+download has a fresh native client directory, including metadata, cache
+and download destination. Require one full package GET per client, with
+the same authenticated fixture and byte checks in both modes.
+
+The disposable NGINX access log records the path, method, status, body
+bytes sent, cache status, upstream status and upstream response length.
+Match each package transfer to the origin request and response records.
+The cold MISS must receive one complete body from the origin. The warm
+HIT must have no origin request. Each cache-off client must fetch the
+whole package from the origin. Missing observations, extra attempts and
+partial responses fail the comparison. Report both differences separately.
+
+Only package requests and response body bytes received from the fixture
+origin count. The comparison excludes metadata, headers, TLS overhead,
+expiry and real-world hit rates. Production logging and policy are unchanged.
+
+Both matrix jobs must complete successfully alongside all required checks
+on the exact tested HEAD.
 
 ## Not claimed
 

@@ -11,7 +11,6 @@ Only an explicitly disposable Docker container is accepted.
 """
 from __future__ import annotations
 
-import collections
 import copy
 import hashlib
 import json
@@ -154,7 +153,10 @@ def nginx_config(base: Path, rid: str, pins: dict, doc: dict, *,
         f"pid {base / 'nginx.pid'};\n"
         f"error_log {base / 'nginx-error.log'} notice;\n"
         "worker_processes 1;\nevents { worker_connections 128; }\n"
-        "http { access_log off;\n"
+        "http {\n"
+        "log_format package '$request_method $request_uri $status $body_bytes_sent "
+        "$upstream_cache_status $upstream_status $upstream_response_length';\n"
+        f"access_log {base / 'traffic.log'} package;\n"
         + "".join(f"{name}_temp_path {base / name};\n"
                   for name in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"))
         + test_upstream
@@ -281,6 +283,27 @@ def dnf_native_signed_download(
     return args
 
 
+def package_transfer(
+    phase: str, uri: str, upstream: str, size: int,
+    lines: list[str], hits: list[str], responses: list[tuple[str, str, int]],
+) -> tuple[int, int]:
+    """Cross-check a single native download against the HTTPS origin."""
+    status = {"cold": "MISS", "warm": "HIT", "off-1": "-", "off-2": "-"}[phase]
+    name = upstream.rsplit("/", 1)[-1]
+    rows = [line.split() for line in lines if name in line]
+    requests = [item for item in hits if name in item]
+    replies = [item for item in responses if name in item[1]]
+    remote = status != "HIT"
+    expected = ["GET", uri, "200", str(size), status]
+    expected.extend(["200", str(size)] if remote else ["-", "-"])
+    if (size <= 0 or rows != [expected]
+            or requests != (["GET " + upstream] if remote else [])
+            or replies != ([("GET", upstream, 200)] if remote else [])):
+        raise AssertionError(f"NATIVE_PACKAGE_TRAFFIC_INVALID phase={phase} "
+                             f"front={len(rows)} origin={len(requests)}")
+    return len(requests), int(rows[0][-1]) if remote else 0
+
+
 def exercise(kind: str) -> None:
     disposable_only(kind)
     nginx = shutil.which("nginx")
@@ -331,19 +354,42 @@ def exercise(kind: str) -> None:
             wait_for_nginx(process, root_url, front_cert)
             route_url = root_url + "/__repocache/repos/" + rid + "/"
             assert expected is not None and signed_key is not None
-            if kind == "apt":
-                original_native_args = apt_native_signed_download(
-                    base, route_url, front_cert, signed_key, expected,
+            package_path = (
+                "pool/main/r/repocache-ci-probe/repocache-ci-probe_0.0.1_all.deb"
+                if kind == "apt" else signed_rpm._RPM_NAME
+            )
+            metadata = "dists/stable/InRelease" if kind == "apt" else "repodata/repomd.xml"
+            original = base / "www/repo" / metadata
+            traffic = base / "traffic.log"
+            package_size = expected.stat().st_size
+
+            def download(phase: str) -> tuple[list[str], int, int]:
+                # Each client starts with empty lists, caches and destination.
+                client = base / phase
+                client.mkdir()
+                offset = traffic.stat().st_size
+                hits, replies = len(backend.hits), len(backend.responses)
+                if kind == "apt":
+                    args = apt_native_signed_download(
+                        client, route_url, front_cert, signed_key, expected,
+                    )
+                else:
+                    assert rpmdb is not None
+                    args = dnf_native_signed_download(
+                        client, route_url, front_cert, signed_key, expected, rpmdb,
+                    )
+                with traffic.open("rb") as stream:
+                    stream.seek(offset)
+                    lines = stream.read().decode("ascii").splitlines()
+                calls, body = package_transfer(
+                    phase, f"/__repocache/repos/{rid}/{package_path}",
+                    "/repo/" + package_path, package_size, lines,
+                    backend.hits[hits:], backend.responses[replies:],
                 )
-                metadata = "dists/stable/InRelease"
-                original = base / "www/repo" / metadata
-            else:
-                assert rpmdb is not None
-                original_native_args = dnf_native_signed_download(
-                    base, route_url, front_cert, signed_key, expected, rpmdb,
-                )
-                metadata = "repodata/repomd.xml"
-                original = base / "www/repo" / metadata
+                return args, calls, body
+
+            original_native_args, cold_calls, cold_body = download("cold")
+            _, warm_calls, warm_body = download("warm")
 
             context = ssl.create_default_context(cafile=str(front_cert))
             first = request(route_url + metadata, context)
@@ -353,10 +399,6 @@ def exercise(kind: str) -> None:
                     or second[:3] != (200, signed_metadata_bytes, "BYPASS")
                     or not any(metadata in url for url in backend.hits)):
                 raise AssertionError("DYNAMIC_METADATA_CACHE_INTEGRITY_UNVERIFIED")
-            package_path = (
-                "pool/main/r/repocache-ci-probe/repocache-ci-probe_0.0.1_all.deb"
-                if kind == "apt" else signed_rpm._RPM_NAME
-            )
             one, two = (
                 request(route_url + package_path, context),
                 request(route_url + package_path, context),
@@ -378,7 +420,6 @@ def exercise(kind: str) -> None:
                 base / "www/repo/repodata/repomd.xml.asc"
             )
             recorded = tampered_path.read_bytes()
-            before_hits = len(backend.hits)
             prior_workers = nginx_master_children(process.pid)
             nginx_config(
                 base, rid, pins, doc, nginx_port=frontend_port,
@@ -390,6 +431,17 @@ def exercise(kind: str) -> None:
                 raise AssertionError("TEST_ONLY_BYPASS_NGINX_SYNTAX_REFUSED")
             process.send_signal(signal.SIGHUP)  # Only detached test process
             await_worker_generation_drained(process, prior_workers)
+            _, first_calls, first_body = download("off-1")
+            _, second_calls, second_body = download("off-2")
+            print(f"Native {kind} package only, two clients per mode: "
+                  f"cache-off origin requests={first_calls + second_calls} "
+                  f"body_bytes={first_body + second_body}, "
+                  f"cold+warm origin requests={cold_calls + warm_calls} "
+                  f"body_bytes={cold_body + warm_body}, "
+                  f"saved_requests={first_calls + second_calls - cold_calls - warm_calls} "
+                  f"saved_body_bytes={first_body + second_body - cold_body - warm_body}",
+                  flush=True)
+            before_hits = len(backend.hits)
             try:
                 tampered_path.write_bytes(b"invalid-ephemeral-metadata-signature\\n")
                 if kind == "apt":
@@ -518,7 +570,7 @@ def exercise(kind: str) -> None:
             print("PASS: " + kind.upper() +
                   " configuration-only repository + stock NGINX HTTPS cache, "
                   "real native signed metadata, package hash/signature, "
-                  "fresh metadata and artifact HIT with identical bytes; signed "
+                  "metadata BYPASS and artifact HIT with identical bytes; signed "
                   "metadata tampering refused on a fresh cache-off path")
             print("NOT VERIFIED: real publisher signatures, installed "
                   "root/systemd/SELinux, protected lifecycle activation, "
