@@ -9,6 +9,11 @@ port rather than trusting `urlsplit().hostname`'s lossy normalization.
 Uppercase hosts, padded ports and noncanonical IPv6 spellings are refused;
 the approved lowercase DNS, canonical IPv4/IPv6 and decimal port forms remain.
 
+The client installer checks the same authority before writing any managed
+files. For example, use `https://cache.example.org:8443`. Both installation
+and runtime reject `https://Cache.example.org:08443`. This check is offline
+and leaves previously installed configuration untouched on refusal.
+
 This reduces ambiguity between the intended operator-provided TLS/catalog
 origin and a normalized origin used later for identity checks. No fallback
 source or server is rewritten; the explicit `repos sync --apply` command

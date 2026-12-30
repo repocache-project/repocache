@@ -52,7 +52,7 @@ if (origin.scheme != "https" or not origin.hostname
 
 hostname = origin.hostname
 try:
-    ipaddress.ip_address(hostname)
+    address = ipaddress.ip_address(hostname)
 except ValueError:
     # Reject ambiguous numeric/hex IPv4 abbreviations and DNS label tricks.
     labels = hostname.split(".")
@@ -62,6 +62,16 @@ except ValueError:
             or all(numeric.fullmatch(label) for label in labels)
             or any(not dns_label.fullmatch(label) for label in labels)):
         raise SystemExit("Invalid server: use a canonical HTTPS origin")
+    authority = hostname.lower()
+else:
+    authority = f"[{address}]" if address.version == 6 else str(address)
+
+# Match the standalone client's _server() before persisting the origin.
+# urlsplit normalizes hostname case and loses any port padding.
+if port is not None:
+    authority += ":" + str(port)
+if origin.netloc != authority:
+    raise SystemExit("Invalid server: use a canonical HTTPS origin")
 PY
 # END SERVER_ARGUMENT_PREFLIGHT
 
