@@ -459,6 +459,20 @@ def validate_install_document(document: Any, *, for_apply: bool = False) -> dict
     return copy.deepcopy(root)
 
 
+def active_zone_targets(validated: dict) -> tuple[int, int, int]:
+    """Count, default and sum of native max_size targets in this input only.
+
+    Use after input validation. Omitted repositories can still be active and
+    disabled routes can still own data. No space or activation check is implied.
+    """
+    default = validated["deployment"]["cache_policy"]["global"]["max_size_bytes"]
+    sizes = [
+        repo.get("cache_overrides", {}).get("max_size_bytes", default)
+        for repo in validated["repositories"] if repo["desired_state"] == "active"
+    ]
+    return len(sizes), default, sum(sizes)
+
+
 def _parse_int(token: str) -> int:
     """Reject huge JSON integer tokens before invoking arbitrary-size int()."""
     digits = token.lstrip("-")

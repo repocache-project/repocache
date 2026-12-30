@@ -185,6 +185,16 @@ The native APT/DNF transaction is **not** generally reversible by an NGINX/venv 
 
 ## 5. Native NGINX policy and disk-pressure contract
 
+The text output of `config validate --file FILE` and
+`deployment preflight --file FILE` shows how many repositories request active
+zones in this file, the default per zone and the sum of their effective
+`max_size_bytes` values. Two active zones inheriting 10 GiB each target 20 GiB
+in total. A warning highlights totals above the default. Review the complete
+inventory and free-space reserve before activation. Omitted repositories,
+retained cache and writes in progress can require additional space. These
+figures describe requested settings only. They neither measure usage nor
+enforce an aggregate quota. JSON v1, exit codes and activation gates are unchanged.
+
 Use stock NGINX manager behavior as the baseline (#97) with global `inactive_seconds` and `max_size_bytes` defaults. A later global-default change **must reach every managed repository that inherits that field, whether explicitly listed in the input or not**, while preserving each stored per-field local override. Derived effective settings are not a promise of permanent cache retention: native NGINX eviction/capacity behaviour may change after a validated policy update, but no omitted repository is implicitly disabled, removed or explicitly force-cleaned. Allow only validated per-repository overrides when the packaged NGINX version **and proven isolated zone/path design** support them; otherwise report unsupported capabilities before activation. Storage pressure thresholds and warnings are advisory until #29/#97 implement and test them. `max_size` is not a hard synchronous filesystem quota; `min_free` may be absent on a distribution build. Invalid capability/low-space handling must not silently disable native safe defaults.
 
 The lifecycle engine retains cache on ordinary repository removal (#95), but **does not assume** stock NGINX can automatically reclaim orphan files after their cache zone is removed. #94 separately investigates priority eviction and orphan reclamation; no policy choice or deletion algorithm from its spike is built into this contract. Under pressure prefer upstream pass-through/failover where actually supported; do not promise uninterrupted package access without executed native/ENOSPC tests. Incomplete metrics are **unknown**, not zero usage.
