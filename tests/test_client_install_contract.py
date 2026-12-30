@@ -6,6 +6,7 @@ Native clean-install, permissions and upgrade behavior remain NOT VERIFIED.
 """
 from __future__ import annotations
 
+import importlib.util
 import os
 import subprocess
 from pathlib import Path
@@ -17,6 +18,12 @@ ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / "client/install.sh"
 BEGIN = "# BEGIN SERVER_ARGUMENT_PREFLIGHT"
 END = "# END SERVER_ARGUMENT_PREFLIGHT"
+
+spec = importlib.util.spec_from_file_location(
+    "installer_runtime_client", ROOT / "client/repocache_client.py")
+assert spec is not None and spec.loader is not None
+client = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(client)
 
 
 def _preflight(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -52,6 +59,8 @@ def test_installer_shell_syntax():
     "https://cache.example.org",
     "https://cache.example.org/",
     "https://cache.example.org:8443",
+    "https://cache.example.org:443/",
+    "https://[::1]",
     "https://[2001:db8::1]:8443",
     "https://127.0.0.1:8443",
     "https://xn--bcher-kva.example.org",
@@ -60,6 +69,25 @@ def test_explicit_https_origin_is_accepted(origin, tmp_path):
     result = _preflight("--server", origin, cwd=tmp_path)
     assert result.returncode == 0, result.stderr
     assert result.stdout == f"SERVER={origin}\n"
+    assert client._server(origin) == origin.rstrip("/")
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("origin", (
+    "https://Cache.example.org",
+    "https://cache.example.org:08443/",
+    "https://127.0.0.1:0443",
+    "https://[2001:0db8::1]:8443",
+    "https://[2001:DB8::1]",
+    "https://[::1]:0443",
+))
+def test_installer_rejects_authorities_the_runtime_would_refuse(origin, tmp_path):
+    with pytest.raises(client.ClientError):
+        client._server(origin)
+    result = _preflight("--server", origin, cwd=tmp_path)
+    assert result.returncode != 0
+    assert "SERVER=" not in result.stdout
+    assert origin not in result.stderr
     assert list(tmp_path.iterdir()) == []
 
 
