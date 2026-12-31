@@ -25,3 +25,23 @@ bypassing cache in a running service actually recovers low disk space
 or that client upstream fallback works. NGINX cache-manager behavior,
 authentic telemetry, installed systemd/SELinux, signed APT/DNF integrity
 and full native acceptance remain NOT VERIFIED (#97/#19).
+
+## Adding or re-enabling a route during a hold
+
+A bypass list identifies only routes previously bypassed. It cannot say
+which other routes were active. The fixed-inventory preview therefore
+requires an additional input when routes are added. Pass the complete
+`previously_active_ids` tuple from the prior inventory, including active
+routes with caching enabled. Use an empty tuple for a new inventory.
+Omission assumes unchanged membership. The preview rejects duplicates,
+unknown or removed IDs and a previous bypass outside the prior inventory.
+Reconcile removals separately. An installed caller would have to verify
+the actual previous inventory, alarm, bypass and generation together.
+
+With missing measurements or during warning hysteresis, existing routes
+retain their prior bypass decisions. Added routes get `proxy_cache off`
+until complete normal readings allow caching. A confirmed critical
+observation still bypasses all active routes. The native parser exercise
+starts with APT under critical pressure, adds DNF while telemetry is stale,
+and checks that both bypass and then return to the exact normal bundle.
+It grants no activation authority and sets no aggregate storage quota.

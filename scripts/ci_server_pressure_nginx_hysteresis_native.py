@@ -6,6 +6,7 @@ Only rootless disposable Debian13/AlmaLinux10 distro containers.
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 from pathlib import Path
@@ -85,7 +86,7 @@ def main() -> None:
             doc, expected_state_generation=0, candidate_pins_by_repository=pins,
             ca_bundle_path=ca,
         )
-        def decide(free, *, old=None, bypass=(), complete=True):
+        def decide(free, *, old=None, bypass=(), complete=True, prior_ids=None):
             return preview_cache_pressure_nginx_recovery_candidate(
                 doc, expected_state_generation=0,
                 candidate_pins_by_repository=pins, ca_bundle_path=ca,
@@ -93,6 +94,7 @@ def main() -> None:
                 disk_writable=True if complete else None,
                 measurements_complete=complete, recovery_margin_bytes=margin,
                 previous_alarm=old, previously_bypassed_ids=bypass,
+                previously_active_ids=prior_ids,
             )
         healthy = decide(warning + margin + 1)
         assert healthy["bypass_repository_ids"] == []
@@ -131,13 +133,40 @@ def main() -> None:
         assert recovered["bypass_repository_ids"] == []
         assert recovered["nginx_candidate"] == raw_normal
         syntax(nginx, root, recovered)
+        # Re-enable DNF after a critical observation with only APT active.
+        prior = copy.deepcopy(doc)
+        for row in prior["repositories"]:
+            if row["kind"] == "dnf":
+                row["desired_state"] = "disabled"
+        apt, = [r["id"] for r in prior["repositories"] if r["kind"] == "apt"]
+        one = preview_cache_pressure_nginx_recovery_candidate(
+            prior, expected_state_generation=0,
+            candidate_pins_by_repository={apt: pins[apt]}, ca_bundle_path=ca,
+            free_bytes=critical, free_inodes=256, disk_writable=True,
+            measurements_complete=True, recovery_margin_bytes=margin,
+        )
+        assert one["bypass_repository_ids"] == [apt]
+        syntax(nginx, root, one)
+        expanded = decide(None, complete=False, old=one["alarm_candidate"]["next_state"],
+                          bypass=tuple(one["bypass_repository_ids"]),
+                          prior_ids=tuple(one["nginx_candidate"]["proposed_repository_ids"]))
+        assert expanded["bypass_repository_ids"] == ids
+        assert expanded["nginx_candidate"] == critical_case["nginx_candidate"]
+        syntax(nginx, root, expanded)
+        resumed = decide(warning + margin + 1,
+                         old=expanded["alarm_candidate"]["next_state"],
+                         bypass=tuple(expanded["bypass_repository_ids"]), prior_ids=tuple(ids))
+        assert resumed["nginx_candidate"] == raw_normal
+        syntax(nginx, root, resumed)
+        print("PASS: expanded inventory bypassed until complete recovery")
         try:
             decide(-1)
         except CachePressureBypassError:
             pass
         else:
             raise AssertionError("UNTRUSTED_NEGATIVE_FREE_SPACE_ACCEPTED")
-        for result in (healthy, critical_case, stale, warning_case, recovered):
+        for result in (healthy, critical_case, stale, warning_case, recovered,
+                       one, expanded, resumed):
             for field in ("authorizes_nginx_policy_apply",
                           "authorizes_nginx_reload",
                           "authorizes_cache_cleanup",

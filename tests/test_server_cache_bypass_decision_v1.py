@@ -262,3 +262,60 @@ def test_repeatable_pure_plan_no_host_or_network_mutation(monkeypatch):
     assert a == b
     assert json.dumps(doc, sort_keys=True) == original
     assert_no_authority(a)
+
+
+@pytest.mark.parametrize("reason", ["low-space", "no-inodes", "read-only"])
+@pytest.mark.parametrize("hold", ["stale", "warning"])
+def test_reenabled_route_cannot_start_caching_during_pressure_hold(reason, hold):
+    old, old_pins, critical, warning = fixture(disable_dnf=True)
+    fault = {"low-space": {"free_bytes": critical},
+             "no-inodes": {"free_bytes": warning + MARGIN + 1, "free_inodes": 0},
+             "read-only": {"free_bytes": warning + MARGIN + 1, "disk_writable": False}}
+    first = proposed(old, old_pins, **fault[reason])
+    assert first["bypass_repository_ids"] == [APT]
+    doc, pins, _, _ = fixture()
+    doc["expected_state_generation"] = 1
+    held = proposed(
+        doc, pins, expected_state_generation=1,
+        free_bytes=None if hold == "stale" else warning,
+        measurements_complete=hold != "stale",
+        previous_alarm=first["alarm_candidate"]["next_state"],
+        previously_active_ids=tuple(first["nginx_candidate"]["proposed_repository_ids"]),
+        previously_bypassed_ids=tuple(first["bypass_repository_ids"]),
+    )
+    assert held["decision_code"] == "HOLD_BYPASS_AND_BYPASS_ADDED_ROUTES"
+    assert held["bypass_repository_ids"] == [DNF, APT]
+    assert held["nginx_candidate"]["server_location_fragment"].count("proxy_cache off;") == 2
+    assert_no_authority(held)
+    recovered = proposed(
+        doc, pins, expected_state_generation=1, free_bytes=warning + MARGIN + 1,
+        previous_alarm=held["alarm_candidate"]["next_state"],
+        previously_bypassed_ids=tuple(held["bypass_repository_ids"]),
+        previously_active_ids=(APT, DNF),
+    )
+    assert recovered["bypass_repository_ids"] == []
+    assert_no_authority(recovered)
+
+
+@pytest.mark.parametrize("previous,bypassed,want", [
+    ((), (), [DNF, APT]),
+    ((APT,), (), [DNF]),
+    ((DNF,), (), [APT]),
+    ((DNF, APT), (DNF,), [DNF]),
+    ((APT, DNF), (), []),
+])
+def test_unknown_preserves_existing_routes_and_bypasses_only_additions(previous, bypassed, want):
+    doc, pins, _, _ = fixture()
+    result = proposed(doc, pins, free_bytes=None, measurements_complete=False,
+                      previously_active_ids=previous, previously_bypassed_ids=bypassed)
+    assert result["alarm_candidate"]["next_state"]["alarm_level"] == "unknown"
+    assert result["bypass_repository_ids"] == want
+    assert_no_authority(result)
+
+
+@pytest.mark.parametrize("previous", [[APT], (True,), (APT, APT), ("unknown",), (APT,) * 501, (DNF,)])
+def test_bad_previous_inventory_refused_even_on_recovery(previous):
+    doc, pins, _, warning = fixture()
+    with pytest.raises(CachePressureBypassError, match="^CACHE_BYPASS_PRIOR_INVENTORY_INVALID$"):
+        proposed(doc, pins, free_bytes=warning + MARGIN + 1, previously_active_ids=previous,
+                 previously_bypassed_ids=(APT,))
