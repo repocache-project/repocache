@@ -29,6 +29,16 @@ class CachePressureBypassError(ValueError):
     """Static rejection code; never reveal caller source names or host paths."""
 
 
+def _prior_subset(ids: tuple[str, ...], active: tuple[str, ...], code: str) -> set[str]:
+    if (type(ids) is not tuple or len(ids) > len(active)
+            or any(type(item) is not str or len(item) > 48 for item in ids)):
+        raise CachePressureBypassError(code)
+    unique = set(ids)
+    if len(unique) != len(ids) or not unique.issubset(active):
+        raise CachePressureBypassError(code)
+    return unique
+
+
 def preview_cache_pressure_nginx_recovery_candidate(
     document: dict[str, Any],
     *,
@@ -42,6 +52,7 @@ def preview_cache_pressure_nginx_recovery_candidate(
     recovery_margin_bytes: int,
     previous_alarm: dict[str, Any] | None = None,
     previously_bypassed_ids: tuple[str, ...] = (),
+    previously_active_ids: tuple[str, ...] | None = None,
     native_min_free_supported: bool = False,
 ) -> dict[str, Any]:
     """Propose cache-off for observed critical pressure, or a safe restore.
@@ -52,6 +63,10 @@ def preview_cache_pressure_nginx_recovery_candidate(
     cannot clear an existing bypass. A directly observed read-only cache,
     exhausted inodes or critical free bytes may propose immediate bypass,
     but never dispatch or reload an installed NGINX service.
+
+    For an expanding inventory pass the complete prior active ID tuple
+    (empty on first use). Omission retains the fixed-inventory contract.
+    Removals require separate reconciliation before evaluating pressure.
     """
     try:
         snapshot = validate_install_document(document, for_apply=True)
@@ -65,12 +80,14 @@ def preview_cache_pressure_nginx_recovery_candidate(
             native_min_free_supported=native_min_free_supported,
         )
         active = tuple(normal["proposed_repository_ids"])
-        if (type(previously_bypassed_ids) is not tuple
-                or len(previously_bypassed_ids) > len(active)
-                or any(type(item) is not str for item in previously_bypassed_ids)
-                or len(set(previously_bypassed_ids)) != len(previously_bypassed_ids)
-                or not set(previously_bypassed_ids).issubset(active)):
-            raise CachePressureBypassError("CACHE_BYPASS_PRIOR_IDS_INVALID")
+        bypassed = _prior_subset(previously_bypassed_ids, active, "CACHE_BYPASS_PRIOR_IDS_INVALID")
+        added: set[str] = set()
+        if previously_active_ids is not None:
+            code = "CACHE_BYPASS_PRIOR_INVENTORY_INVALID"
+            prior = _prior_subset(previously_active_ids, active, code)
+            if not bypassed.issubset(prior):
+                raise CachePressureBypassError(code)
+            added = set(active) - prior
 
         thresholds = snapshot["deployment"]["cache_policy"]["disk_pressure"]
         alarm = evaluate_cache_pressure_alarm(
@@ -100,6 +117,11 @@ def preview_cache_pressure_nginx_recovery_candidate(
         elif level == "normal" and alarm["measurements_complete"]:
             selected = ()
             decision = "PROPOSE_RESTORE_AFTER_VERIFIED_RECOVERY"
+        elif added:
+            # Holding the old bypass alone would open a new writer on
+            # every newly enabled route before we have verified recovery.
+            selected = tuple(sorted(added | bypassed))
+            decision = "HOLD_BYPASS_AND_BYPASS_ADDED_ROUTES"
         else:
             selected = previously_bypassed_ids
             decision = "HOLD_LAST_BYPASS_WHILE_NOT_RECOVERED"
