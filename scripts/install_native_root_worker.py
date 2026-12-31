@@ -1080,6 +1080,17 @@ def _repair_proposal(raw: bytes, prior_raw: bytes, prior_sha256: str, decision_s
     generation = _validate_proposed_v2_snapshot(previous)["generation"]
     current = parse_install_bytes(base64.b64decode(previous["configuration_base64"]), for_apply=True)
     proposed = parse_install_bytes(raw, for_apply=True)
+    # The validated snapshot guarantees unique identities for present rows.
+    # A repair may refer to them without repeating the allocated ID. Never
+    # infer an ID from a retired reservation or allocate one during repair.
+    present = {_canonical_identity(row): row["id"] for row in current["repositories"]}
+    for row in proposed["repositories"]:
+        if "id" not in row:
+            identifier = present.get(_canonical_identity(row))
+            if identifier is None:
+                _reject("REPAIR_REPOSITORY_NOT_FOUND")
+            row["id"] = identifier
+    # Revalidate the complete request, including explicit/inferred ID collisions.
     plan = plan_declarative_reconciliation(
         current, proposed, current_generation=generation,
     )

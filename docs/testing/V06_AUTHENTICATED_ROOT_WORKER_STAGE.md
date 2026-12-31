@@ -168,6 +168,13 @@ Pin its independently reviewed SHA-256. Set the partial install document's
   --proposal-output /absolute/private-stage/reviewed-repair-state.json
 ~~~
 
+A listed repository may omit its ID when its kind, canonical HTTPS
+origin, case-sensitive base path and layout identify an existing repository
+in the pinned snapshot. This lets a repair reuse an automatically assigned
+ID from installation. Repair never allocates an ID or revives a retired
+reservation. Unknown identities and duplicate targets are refused. Review
+changes to trust references and policy even when the identity matches.
+
 The existing declarative planner preserves every omitted repository and
 the all-time reservation ledger. A changed configuration advances one
 generation. An unchanged partial request preserves the exact committed
