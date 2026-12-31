@@ -85,6 +85,107 @@ def test_initial_proposal_refuses_invalid_input(fault):
         install._initial_proposal(json.dumps(config).encode(), decision)
 
 
+@pytest.mark.parametrize("omit_custom_id", [False, True])
+def test_repeat_install_document_reuses_automatic_and_custom_ids(omit_custom_id):
+    source = Path(__file__).resolve().parents[1] / "docs/examples/server-install-v1.json"
+    initial = source.read_bytes()
+    prior = install._initial_proposal(initial, "d" * 64)
+    config = json.loads(initial)
+    config["expected_state_generation"] = 1
+    # The example mixes an explicit APT ID with a generated DNF ID.
+    assert "id" not in config["repositories"][1]
+    if omit_custom_id:
+        del config["repositories"][0]["id"]
+        config["repositories"].reverse()
+    assert install._repair_proposal(
+        json.dumps(config).encode(), prior, hashlib.sha256(prior).hexdigest(), "e" * 64,
+    ) == prior
+
+
+def test_automatic_dnf_identity_does_not_hide_a_change_of_trust_reference():
+    import base64
+
+    source = Path(__file__).resolve().parents[1] / "docs/examples/server-install-v1.json"
+    initial = source.read_bytes()
+    prior = install._initial_proposal(initial, "d" * 64)
+    config = json.loads(initial)
+    config["expected_state_generation"] = 1
+    dnf = config["repositories"].pop()
+    assert "id" not in dnf and dnf["kind"] == "dnf"
+    config["repositories"] = [dnf]
+    dnf["layout"]["gpg_key_refs"] = ["file:/etc/repocache/keys/replacement.gpg"]
+    updated = install._repair_proposal(
+        json.dumps(config).encode(), prior, hashlib.sha256(prior).hexdigest(), "e" * 64,
+    )
+    old, new = json.loads(prior), json.loads(updated)
+    assert new["state_generation"] == 2
+    assert new["approval_reference"]["decision_sha256"] == "e" * 64
+    assert new["configuration_sha256"] != old["configuration_sha256"]
+    assert new["id_reservations"] == old["id_reservations"]
+    assert new["repository_records"] == old["repository_records"]
+    rows = json.loads(base64.b64decode(new["configuration_base64"]))["repositories"]
+    assert rows[0] == json.loads(initial)["repositories"][0]
+    assert rows[1] == dict(dnf, id=old["repository_records"][1]["id"])
+    config["expected_state_generation"] = 2
+    assert install._repair_proposal(
+        json.dumps(config).encode(), updated, hashlib.sha256(updated).hexdigest(), "f" * 64,
+    ) == updated
+
+
+def test_partial_repair_matches_canonical_identity_and_preserves_history():
+    prior = snapshot(count=2, generation=2, previous=snapshot(count=3))
+    prior_raw = json.dumps(prior, sort_keys=True, separators=(",", ":")).encode()
+    prior_sha = hashlib.sha256(prior_raw).hexdigest()
+    request = document(count=1, generation=2)
+    row = request["repositories"][0]
+    row["desired_state"] = "active"
+    row["upstream"]["base_url"] = "https://mirror0.example.invalid:443/debian/"
+    explicit = install._repair_proposal(json.dumps(request).encode(), prior_raw, prior_sha, "e" * 64)
+    del row["id"]
+    implicit = install._repair_proposal(json.dumps(request).encode(), prior_raw, prior_sha, "e" * 64)
+    assert implicit == explicit
+    updated = json.loads(implicit)
+    assert updated["state_generation"] == 3
+    assert updated["id_reservations"] == prior["id_reservations"]
+    assert updated["repository_records"][0]["id"] == "repo-0"
+    assert updated["repository_records"][0]["desired_state"] == "active"
+    assert updated["repository_records"][0]["observed_state"] == "not-activated"
+    assert updated["repository_records"][1] == prior["repository_records"][1]
+
+
+@pytest.mark.parametrize("fault", ["new", "retired", "path-case", "layout", "collision", "stale", "pin"])
+def test_idless_repair_refuses_unknown_or_conflicting_targets(fault):
+    prior = snapshot(count=2, generation=2, previous=snapshot(count=3))
+    prior_raw = json.dumps(prior, sort_keys=True, separators=(",", ":")).encode()
+    digest = hashlib.sha256(prior_raw).hexdigest()
+    request = document(count=1, generation=2)
+    row = request["repositories"][0]
+    del row["id"]
+    if fault in ("new", "retired"):
+        index = 3 if fault == "new" else 2
+        row["upstream"] = document(count=4)["repositories"][index]["upstream"]
+    elif fault == "path-case":
+        row["upstream"]["base_url"] = "https://mirror0.example.invalid/Debian/"
+    elif fault == "layout":
+        row["layout"]["suites"] = ["other"]
+    elif fault == "collision":
+        # Explicit and inferred rows would both address repo-0.
+        other = document(count=2)["repositories"][1]
+        other["id"] = "repo-0"
+        request["repositories"].append(other)
+    elif fault == "stale":
+        request["expected_state_generation"] = 1
+    elif fault == "pin":
+        digest = "0" * 64
+    reason = {
+        "collision": "duplicate ID",
+        "stale": "stale preview",
+        "pin": "PREVIOUS_STATE_PIN_MISMATCH",
+    }.get(fault, "REPAIR_REPOSITORY_NOT_FOUND")
+    with pytest.raises(ValueError, match=reason):
+        install._repair_proposal(json.dumps(request).encode(), prior_raw, digest, "e" * 64)
+
+
 def test_partial_repair_preserves_reservations_and_exact_no_change():
     old = snapshot(count=2)
     prior = snapshot(count=1, generation=2, previous=old)
@@ -152,8 +253,8 @@ def test_prepare_initial_proposal_refuses_shared_output_parent(tmp_path, monkeyp
     assert not output.exists()
 
 
-@pytest.mark.parametrize("repair", [False, True])
-def test_prepare_proposal_has_private_no_replace_output(candidate, tmp_path, monkeypatch, repair):
+@pytest.mark.parametrize("repair,omit_id", [(False, False), (True, False), (True, True)])
+def test_prepare_proposal_has_private_no_replace_output(candidate, tmp_path, monkeypatch, repair, omit_id):
     authenticate = stage._authenticated_payloads
 
     def compatible(*args, **kwargs):
@@ -165,6 +266,8 @@ def test_prepare_proposal_has_private_no_replace_output(candidate, tmp_path, mon
     archive, digest, commit, _detached = candidate
     source = tmp_path / "reviewed-install.json"
     config = document(count=1, generation=int(repair))
+    if omit_id:
+        del config["repositories"][0]["id"]
     options = {}
     if repair:
         prior = tmp_path / "previous-state.json"
