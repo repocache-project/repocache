@@ -5,6 +5,21 @@ feature, or native/SELinux acceptance. The scriptable client still refuses
 `repos sync --apply` until a separately reviewed installed transaction and
 the final host evidence exist.
 
+## Fallback destination
+
+The active server catalog candidate and the native client reject a selected
+upstream that points back to the same HTTPS host and effective port as the
+cache. For example, `https://mirror.example.org/packages/` cannot back up
+`https://mirror.example.org:443/__repocache/repos/base/`. Use the original
+independently trusted upstream. Different ports can identify distinct services,
+but cannot establish independence from shared DNS, network or host failures.
+
+New proposals, route checks and retries require distinct origins. Offline
+recovery still reconstructs the exact bytes of older protected transactions,
+including previously admitted path-only differences. A changed proposal is
+refused even if its digest is recomputed. The historical catalog reader and
+the disabled source application command are unchanged.
+
 ## What the compiler guarantees
 
 `client/native_fallback_plan.py` takes a strict source file baseline SHA-256,

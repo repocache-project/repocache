@@ -464,6 +464,7 @@ def _current_route(record: dict, root: Path) -> str:
     try:
         server = client._server(client._installed_server_config(root))
         cache = record["cache"]
+        fallback.require_distinct_origins(record["upstream"], cache)
         path = urlsplit(cache).path
         if (not client._NATIVE_CACHE_PATH.fullmatch(path)
                 or cache != server + path):

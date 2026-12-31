@@ -257,14 +257,16 @@ def test_registry_directory_identity_rechecked_after_operation(tmp_path):
 
 
 @pytest.mark.parametrize("mode", [
-    "exact", "withdrawn", "changed-path", "different-upstream",
+    "exact", "withdrawn", "changed-path", "different-upstream", "same-origin",
     "prefix-only", "foreign-origin", "legacy", "origin-drift", "offline",
 ])
 def test_current_route_requires_exact_fresh_authenticated_mapping(monkeypatch, mode):
     monkeypatch.setattr(helper.os, "getresuid", lambda: (0, 0, 0))
     upstream = "https://deb.example.org/debian/"
     cache = CACHE
-    if mode == "foreign-origin":
+    if mode == "same-origin":
+        upstream = "https://cache.example.org:443/other/"
+    elif mode == "foreign-origin":
         cache = "https://foreign.example.org/__repocache/repos/baseos/"
     elif mode == "legacy":
         cache = "https://cache.example.org/debian/"
@@ -304,7 +306,7 @@ def test_current_route_requires_exact_fresh_authenticated_mapping(monkeypatch, m
     else:
         with pytest.raises(helper.BoundaryRefused):
             helper._current_route(record, Path("/"))
-        if mode in ("foreign-origin", "legacy"):
+        if mode in ("foreign-origin", "legacy", "same-origin"):
             assert not calls
 
 
