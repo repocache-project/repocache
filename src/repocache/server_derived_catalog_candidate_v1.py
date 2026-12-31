@@ -147,6 +147,10 @@ def preview_derived_catalog_from_nginx_dump(
     if any(not _client_url_is_canonical(url)
            for row in mapped for url in row.values()):
         _deny("CLIENT_URL_INVALID")
+    for row in mapped:
+        upstream = urlsplit(row["upstream"])
+        if upstream.hostname == deployment["hostname"] and (upstream.port or 443) == port:
+            _deny("UPSTREAM_IS_CACHE_ORIGIN")
     mapped.sort(key=lambda item: (item["upstream"], item["cache"]))
     catalog = {"schema": 1, "repositories": mapped}
     if len(json.dumps(catalog, sort_keys=True).encode("utf-8")) > _MAX_CATALOG:

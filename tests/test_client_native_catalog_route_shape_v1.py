@@ -169,3 +169,20 @@ def test_large_untrusted_catalog_values_refuse_with_fixed_error():
     with pytest.raises(client.ClientError) as exc:
         preview(c)
     assert "secret" not in str(exc.value)
+
+
+@pytest.mark.parametrize("server,upstream", [
+    (SERVER, SERVER + "/mirror/"),
+    (SERVER, SERVER + ":443/mirror/"),
+    (SERVER + ":443", SERVER + "/mirror/"),
+    (SERVER + ":8443", SERVER + ":8443/mirror/"),
+    ("https://[2001:db8::1]", "https://[2001:db8::1]:443/mirror/"),
+    ("https://[2001:db8::1]", "https://[2001:0db8::1]/mirror/"),
+])
+def test_native_preview_rejects_self_fallback_but_legacy_read_is_unchanged(server, upstream):
+    c = {"schema": 1, "repositories": [{
+        "upstream": upstream, "cache": server + "/__repocache/repos/debian-main/",
+    }]}
+    assert client._validate_catalog(server, c) == c
+    with pytest.raises(client.ClientError):
+        preview(c, server=server, source=upstream)

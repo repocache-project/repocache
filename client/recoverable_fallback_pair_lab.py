@@ -529,6 +529,7 @@ def _apply_sandbox(root: Path, ident: str, *, crash: str | None,
                 if retain_companion and _manager(source) != "apt":
                     raise PairRefused("Retained companion is APT-only")
                 if journal is not None:
+                    compiler.require_distinct_origins(approved["upstream"], approved["cache"])
                     if retain_companion != (journal["schema"] in (4, 5)):
                         raise PairRefused("Existing transaction uses a different rollback contract")
                     if journal["phase"] != "installed":

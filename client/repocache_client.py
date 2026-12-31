@@ -1154,6 +1154,13 @@ def preview_native_client_catalog_route(
         match = _NATIVE_CACHE_PATH.fullmatch(urlsplit(cache).path)
         assert match is not None
         if source == upstream:
+            # The compiler requires canonical IP literals. An expanded IPv6
+            # spelling must not turn a single origin into two apparent ones.
+            authority = urlsplit(source).netloc
+            if authority.startswith("["):
+                _server("https://" + authority)
+            if _same_https_origin(source, origin):
+                raise ClientError("Native catalog fallback origin is invalid")
             if match.group(1) != repository_id:
                 raise ClientError("Native catalog route ID mismatch")
             exact_count += 1

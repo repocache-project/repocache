@@ -256,3 +256,38 @@ def test_forged_proposal_authority_flags_cannot_pass_byte_convergence():
     assert not plan.proposal_bytes_converged(
         replace(rpm, native_fallback_verified=True), rpm.proposed,
     )
+
+
+@pytest.mark.parametrize("source,template,base", [
+    ("etc/apt/sources.list", APT, UPSTREAM),
+    ("etc/apt/sources.list.d/main.sources", DEB822, UPSTREAM),
+    ("etc/yum.repos.d/alma.repo", DNF, RPM_UPSTREAM),
+])
+@pytest.mark.parametrize("authority,other", [
+    ("mirror.example.org", "mirror.example.org:443"),
+    ("mirror.example.org:443", "mirror.example.org"),
+    ("mirror.example.org:8443", "mirror.example.org:8443"),
+    ("192.0.2.1", "192.0.2.1"),
+    ("[2001:db8::1]", "[2001:db8::1]:443"),
+])
+def test_distinct_paths_do_not_provide_independent_fallback(source, template, base,
+                                                          authority, other):
+    upstream = f"https://{authority}/packages/"
+    raw = template.replace(base, upstream)
+    cache = f"https://{other}/__repocache/repos/approved/"
+    with pytest.raises(plan.FallbackRefused, match="independent"):
+        compile_one(source, raw, raw, upstream=upstream, cache=cache)
+
+
+@pytest.mark.parametrize("source,template,base", [
+    ("etc/apt/sources.list", APT, UPSTREAM),
+    ("etc/yum.repos.d/alma.repo", DNF, RPM_UPSTREAM),
+])
+def test_distinct_fixture_ports_preserve_original_authorities(source, template, base):
+    upstream = "https://127.0.0.1:18443/repo/"
+    cache = "https://127.0.0.1:18444/repo/"
+    raw = template.replace(base, upstream)
+    result = compile_one(source, raw, raw, upstream=upstream, cache=cache)
+    urls = result.companion[1] if result.companion else result.proposed
+    assert urls.index(cache.encode()) < urls.index(upstream.encode())
+    assert result.native_fallback_verified is False

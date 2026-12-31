@@ -99,7 +99,8 @@ def test_corrupt_journal_missing_required_inode_identity_is_refused(
         os.close(fd)
 
 
-def test_journal_rejects_recomputed_digests_for_unapproved_proposal(tmp_path, monkeypatch):
+@pytest.mark.parametrize("host", ["cache.example.org", "mirror.example.org:443"])
+def test_journal_rejects_recomputed_digests_for_unapproved_proposal(tmp_path, monkeypatch, host):
     import json
 
     ident = "b" * 32
@@ -108,25 +109,23 @@ def test_journal_rejects_recomputed_digests_for_unapproved_proposal(tmp_path, mo
                 b"baseurl=https://mirror.example.org/alma/\nenabled=1\n"
                 b"gpgcheck=1\nrepo_gpgcheck=1\n"
                 b"gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-10\n")
-    cache = "https://cache.example.org/__repocache/repos/approved/"
+    cache = f"https://{host}/__repocache/repos/approved/"
     approval = {"schema": 1, "id": ident, "source": source,
                 "source_sha256": lab._hash(original), "entry_sha256": lab._hash(original),
                 "upstream": "https://mirror.example.org/alma/", "cache": cache,
                 "route_sha256": lab._hash(cache.encode("ascii"))}
-    proposal = lab.compiler.compile_fallback(
-        source=source, original=original, expected_source_sha256=lab._hash(original),
-        selected_entry_sha256=lab._hash(original), managed_id=ident,
-        upstream=approval["upstream"], cache=cache)
+    # Reproduce historical bytes independently of today's admission rules.
+    proposed = original.replace(b"baseurl=", b"baseurl=" + cache.encode("ascii") + b" ")
     journal = {
         "schema": 2, "id": ident, "phase": "armed",
         "source": source, "companion": None,
         "approval": approval, "approval_sha256": lab._hash(lab._pack(approval)),
-        "original": lab._blob(original), "proposed": lab._blob(proposal.proposed),
+        "original": lab._blob(original), "proposed": lab._blob(proposed),
         "mirror": lab._blob(b""), "original_id": [8, 12],
         "proposed_id": [8, 13], "mirror_id": None, "restore_id": None,
         "mode": 0o644, "gid": 0,
         "original_digest": lab._hash(original),
-        "proposed_digest": lab._hash(proposal.proposed),
+        "proposed_digest": lab._hash(proposed),
         "mirror_digest": lab._hash(b""),
     }
     (tmp_path / lab._journal_name(ident)).write_bytes(b"fixture")
@@ -135,8 +134,7 @@ def test_journal_rejects_recomputed_digests_for_unapproved_proposal(tmp_path, mo
     fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         assert lab._get_journal(fd, ident) == journal
-        modified = proposal.proposed.replace(cache.encode("ascii"),
-                                             b"https://other.example.org/repo/")
+        modified = proposed.replace(cache.encode("ascii"), b"https://other.example.org/repo/")
         journal["proposed"] = lab._blob(modified)
         journal["proposed_digest"] = lab._hash(modified)
         with pytest.raises(lab.PairRefused, match="exact approved proposal"):
@@ -320,3 +318,26 @@ def test_dnf4_rewalk_pins_every_ancestor(tmp_path, fault):
                     root, leaf, pinned=fd, expected_chain=chain)
     finally:
         os.close(fd)
+
+
+@pytest.mark.parametrize("apply", [lab.apply_sandbox, lab.apply_catalog_bound_sandbox])
+def test_retry_cannot_readmit_legacy_same_origin_pair(tmp_path, monkeypatch, apply):
+    from contextlib import nullcontext
+
+    ident = "b" * 32
+    approval = {"source": "etc/yum.repos.d/approved.repo",
+                "upstream": "https://mirror.example.org/alma/",
+                "cache": "https://mirror.example.org:443/__repocache/repos/approved/"}
+    journal = {"source": approval["source"], "phase": "installed", "schema": 2}
+    monkeypatch.setattr(lab, "_private_mount_tree", lambda *_: None)
+    monkeypatch.setattr(lab.boundary, "_state", lambda *_: nullcontext((None, None)))
+    monkeypatch.setattr(lab, "_sandbox", lambda *_: None)
+    monkeypatch.setattr(lab.boundary, "_exclusive_lock", lambda *_: nullcontext())
+    monkeypatch.setattr(lab, "_refuse_pending_journal", lambda *_: None)
+    monkeypatch.setattr(lab, "_get_journal", lambda *_: journal)
+    monkeypatch.setattr(lab.boundary, "_manifest", lambda *_: approval)
+    monkeypatch.setattr(lab, "_pair_scope", lambda *_: nullcontext())
+    with pytest.raises(lab.PairRefused) as exc:
+        apply(tmp_path, ident)
+    assert isinstance(exc.value.__cause__, lab.compiler.FallbackRefused)
+    assert not list(tmp_path.iterdir())

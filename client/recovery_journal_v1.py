@@ -208,7 +208,9 @@ def _get_journal(fd: int, ident: str) -> dict | None:
                     or identity["mode"] != j["mode"]
                     or identity["size"] != len(original)):
                 raise PairRefused("Journal source identity mismatch")
-        compiled = compiler.compile_fallback(
+        # Reproduce old approvals even if new fallback rules would reject
+        # them. Applying or retrying still requires distinct origins.
+        compiled = compiler._reconstruct_fallback(
             source=j["source"], original=original,
             expected_source_sha256=approval["source_sha256"],
             selected_entry_sha256=approval["entry_sha256"],

@@ -162,3 +162,30 @@ def test_malformed_url_still_fails_install_validation(build, render_dump):
     ):
         build(source, raw=raw)
     assert source == before
+
+
+@pytest.mark.parametrize("build", [preview, strict_preview])
+@pytest.mark.parametrize("listener,port", [(443, ""), (443, ":443"), (8443, ":8443")])
+@pytest.mark.parametrize("index", [0, 1])
+def test_active_catalog_refuses_cache_as_its_own_upstream(build, listener, port, index):
+    source = doc()
+    source["deployment"]["listen"].update(hostname="mirror.example.invalid", https_port=listener)
+    for i, row in enumerate(source["repositories"]):
+        authority = "mirror.example.invalid" + (port if i == index else ":9443")
+        row["upstream"]["base_url"] = f"https://{authority}/origin-{i}/"
+    before = copy.deepcopy(source)
+    with pytest.raises(DerivedCatalogCandidateError, match="UPSTREAM_IS_CACHE_ORIGIN"):
+        build(source)
+    assert source == before
+    # Disabled entries cannot invalidate the remaining distinct-port route.
+    source["repositories"][index]["desired_state"] = "disabled"
+    result = build(source)
+    assert result["authorizes_catalog_publication"] is False
+    catalog = result["candidate_catalog"]
+    assert len(catalog["repositories"]) == 1
+    other = source["repositories"][1 - index]
+    origin = "https://mirror.example.invalid" + ("" if listener == 443 else ":8443")
+    shape = client.preview_native_client_catalog_route(
+        origin, catalog, upstream=other["upstream"]["base_url"], repository_id=other["id"],
+    )
+    assert shape["authorizes_source_write"] is False

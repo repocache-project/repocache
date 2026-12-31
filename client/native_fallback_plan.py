@@ -181,6 +181,15 @@ def _dnf_endpoint(entry: bytes) -> tuple[str, bytes]:
     return uri, matches[0].group(2)
 
 
+def require_distinct_origins(upstream: str, cache: str) -> None:
+    """Different paths on one HTTPS service cannot provide fallback."""
+    original = urlsplit(_canonical_https(upstream))
+    preferred = urlsplit(_canonical_https(cache))
+    if (original.hostname == preferred.hostname
+            and (original.port or 443) == (preferred.port or 443)):
+        raise FallbackRefused("Cache and upstream are not independent")
+
+
 def compile_fallback(*, source: str, original: bytes,
                      expected_source_sha256: str, selected_entry_sha256: str,
                      managed_id: str, upstream: str, cache: str) -> FallbackProposal:
@@ -188,6 +197,22 @@ def compile_fallback(*, source: str, original: bytes,
 
     The cache URL must have been independently authenticated and explicitly
     approved by the future privileged helper. No approval is accepted here.
+    """
+    require_distinct_origins(upstream, cache)
+    return _reconstruct_fallback(
+        source=source, original=original, expected_source_sha256=expected_source_sha256,
+        selected_entry_sha256=selected_entry_sha256, managed_id=managed_id,
+        upstream=upstream, cache=cache,
+    )
+
+
+def _reconstruct_fallback(*, source: str, original: bytes,
+                          expected_source_sha256: str, selected_entry_sha256: str,
+                          managed_id: str, upstream: str, cache: str) -> FallbackProposal:
+    """Recreate exact historical bytes for comparison, never grant admission.
+
+    Older journals could name two different URLs on one origin. Keep the
+    original checks here so those transactions can still be recovered offline.
     """
     if type(managed_id) is not str or not _ID.fullmatch(managed_id):
         raise FallbackRefused("Invalid protected managed identifier")
