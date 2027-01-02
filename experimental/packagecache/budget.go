@@ -12,6 +12,9 @@ import (
 type budget struct {
 	mu        sync.Mutex
 	available int64
+	limits    limits
+	blocked   bool
+	measure   func() (uint64, uint64, bool)
 }
 
 type lease struct {
@@ -24,13 +27,16 @@ func (b *budget) NewLease(ctx context.Context, _ cache.StageKind) (cache.Staging
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if !b.admit() {
+		return nil, cache.ErrStagingBudgetExceeded
+	}
 	return &lease{b: b}, nil
 }
 
 func (l *lease) Reserve(n int64) error {
 	l.b.mu.Lock()
 	defer l.b.mu.Unlock()
-	if l.closed || n < 0 || n > l.b.available {
+	if l.closed || n < 0 || n > l.b.available || !l.b.allowed() {
 		return cache.ErrStagingBudgetExceeded
 	}
 	l.b.available -= n

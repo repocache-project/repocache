@@ -50,14 +50,13 @@ type route struct {
 	metadata          map[string]bool
 	transport         *http.Transport
 	shared            *cache.Handler
-	disk              cache.ExtendedCache
-	slots             chan struct{}
-	mu                sync.RWMutex
-	withdrawn         bool
+	*store
+	mu        sync.RWMutex
+	withdrawn bool
 }
 
-func newRoute(i inventory, host string, ca *x509.Certificate, dir string, stage *budget) (*route, error) {
-	if !originURL.MatchString(i.Origin) || !pathName.MatchString(i.Repository) || strings.Contains(i.Repository, "/") ||
+func newRoute(i inventory, host string, ca *x509.Certificate, poolStore *store) (*route, error) {
+	if poolStore == nil || !originURL.MatchString(i.Origin) || !pathName.MatchString(i.Repository) || strings.Contains(i.Repository, "/") ||
 		!pathName.MatchString(i.Package) || !digest.MatchString(i.SHA256) || i.Signer == "" || i.Generation == "" || i.Until.IsZero() || ca == nil {
 		return nil, fmt.Errorf("invalid inventory")
 	}
@@ -74,17 +73,10 @@ func newRoute(i inventory, host string, ca *x509.Certificate, dir string, stage 
 	}
 	pool := x509.NewCertPool()
 	pool.AddCert(ca)
-	cfg := cache.DefaultCacheConfig().WithMaxSize(16 << 20)
-	cfg.Integrity = cache.IntegritySHA256
-	cfg.StagingBudget = stage
-	disk, err := cache.NewDiskCacheWithConfig(dir, cfg)
-	if err != nil {
-		return nil, err
-	}
 	s := &route{inventory: i, host: host, prefix: "/__repocache/repos/" + i.Repository + "/", metadata: m,
-		key: fmt.Sprintf("/%x", sha256.Sum256(append(raw, ca.Raw...))), disk: disk, slots: make(chan struct{}, 4),
+		key: fmt.Sprintf("/%x", sha256.Sum256(append(raw, ca.Raw...))), store: poolStore,
 		transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}, DisableCompression: true, MaxResponseHeaderBytes: 16384}}
-	s.shared = cache.NewHandlerWithOptions(disk, http.HandlerFunc(s.fill), &cache.HandlerOptions{TempDir: dir, StagingBudget: stage})
+	s.shared = cache.NewHandlerWithOptions(s.disk, http.HandlerFunc(s.fill), &cache.HandlerOptions{TempDir: s.dir, StagingBudget: s.stage})
 	s.shared.Shared = true
 	return s, nil
 }
@@ -96,10 +88,7 @@ func (s *route) close() error {
 	s.transport.CloseIdleConnections()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := s.shared.Shutdown(ctx); err != nil {
-		return err
-	}
-	return s.disk.Close()
+	return s.shared.Shutdown(ctx)
 }
 
 func fail(w http.ResponseWriter, n int) {
@@ -291,7 +280,7 @@ func (s *route) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var data []byte
 	var n int
 	outcome := "BYPASS"
-	if direct {
+	if direct || !s.stage.admit() {
 		n, h, data = s.read(r.Context(), r.Method, path, fields)
 		if n == 502 {
 			fail(w, n)

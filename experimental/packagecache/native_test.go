@@ -15,6 +15,8 @@ import (
 	"time"
 )
 
+var fixtureLimits = limits{entries: 16 << 20, temporary: 8 << 20, retention: time.Hour, floor: 32 << 20, margin: 4 << 20, inodes: 128}
+
 // This server exists only in the test binary, in the disposable native job.
 func TestNativeFixture(t *testing.T) {
 	if os.Getenv("REPOCACHE_DISPOSABLE_SIGNED_ROUTE_CI") != "1" {
@@ -47,7 +49,16 @@ func TestNativeFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer l.Close()
-	s, err := newRoute(in.inventory, l.Addr().String(), ca, t.TempDir(), &budget{available: 8 << 20})
+	volume, err := openStore(t.TempDir(), fixtureLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := volume.disk.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	s, err := newRoute(in.inventory, l.Addr().String(), ca, volume)
 	if err != nil {
 		t.Fatal(err)
 	}

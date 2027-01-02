@@ -8,6 +8,7 @@ import email.utils
 import hashlib
 import http.server
 import json
+import os
 from pathlib import Path
 import select
 import shutil
@@ -86,6 +87,7 @@ def endpoint(config):
     with subprocess.Popen(
         ["/opt/package-cache.test", "-test.run=^TestNativeFixture$", "-test.timeout=6m"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        env={**os.environ, "TMPDIR": "/cache-fixture"},
     ) as process:
         try:
             process.stdin.write(json.dumps(config) + "\n")
@@ -187,6 +189,28 @@ def exercise(kind):
                       f"direct_body_bytes={sum(x[2] for x in direct)} "
                       f"cache_requests={sum(x[1] for x in cached)} "
                       f"cache_body_bytes={sum(x[2] for x in cached)}", flush=True)
+
+                # Dedicated 64 MiB container tmpfs. External allocation must
+                # suppress even a warm lookup, then release the original object.
+                volume = Path("/cache-fixture")
+                if not volume.is_mount() or shutil.disk_usage(volume).total != 64 << 20:
+                    raise RuntimeError("expected isolated fixture mount")
+                with tempfile.TemporaryFile(dir=volume) as external:
+                    os.posix_fallocate(external.fileno(), 0, 32 << 20)
+                    low = shutil.disk_usage(volume).free
+                    if not 0 < low < 40 << 20:
+                        raise AssertionError("pressure not observed")
+                    download(policy + "-pressure", url, front_ca, 1)
+                    if os.fstat(external.fileno()).st_size != 32 << 20:
+                        raise AssertionError("unexpected external file change")
+                high = shutil.disk_usage(volume).free
+                if high <= 44 << 20:
+                    raise AssertionError("no recovery margin")
+                download(policy + "-restored", url, front_ca, 0)
+                if events.read_text().splitlines() != ["MISS", "HIT", "MISS", "BYPASS", "HIT"]:
+                    raise AssertionError("pressure did not bypass and resume")
+                print(f"Native {kind} {policy} pressure BYPASS HIT "
+                      f"free_low={low} free_recovered={high}", flush=True)
 
                 # A warm valid object cannot establish refusal of changed bytes.
                 # Force a direct full read with an explicit request directive.

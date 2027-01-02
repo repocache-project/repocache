@@ -58,6 +58,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           docker run --rm --network bridge \
+            --tmpfs /cache-fixture:rw,noexec,nosuid,nodev,size=64m \
             --env REPOCACHE_DISPOSABLE_SIGNED_ROUTE_CI=1 \
             --mount "type=bind,source=$PWD,target=/workspace,readonly" \
             --mount "type=bind,source=$RUNNER_TEMP/fixture,target=/opt/package-cache.test,readonly" \

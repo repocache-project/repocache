@@ -29,11 +29,24 @@ cache between this decision and the client.
   verification. This fixture requires known lengths up to 2 MiB and four
   concurrent requests at most. Larger responses and unsupported wire forms
   are refused. No redirect, credential forwarding or arbitrary destination.
-* The disposable store targets 16 MiB. An additional shared 8 MiB staging
+* All fixture routes in a process share one exclusive store, four transfer
+  slots and one 16 MiB target for logical entries. An additional shared 8 MiB staging
   budget covers handler and backend leases including asynchronous writes.
-  A refused stage can still deliver verified origin bytes. These limits
-  do not prove global allocated space, inodes, free-space protection,
-  multi-generation pressure recovery or fleet-wide enforcement.
+  A refused stage can still deliver verified origin bytes. The hourly cleanup uses
+  age since storage (one hour in the fixture), independently of HTTP expiry.
+  Capacity can evict earlier. A failed stage can already have cost one
+  or more LRU victims. A MISS is no guarantee of publication.
+* On Linux, check available bytes, free inodes and mount writability before
+  lookup, new staging leases and further reservations. Bypass under pressure
+  or missing data. Retain the 32 MiB floor plus the entire staging allowance.
+  After pressure require a further 4 MiB free. Stop at 128 free inodes.
+  Refuse an unsafe initial open. The dedicated 64 MiB container tmpfs test
+  allocates 32 MiB outside the store, requires a fresh native download and
+  then restores a warm hit after releasing only that allocation.
+  These thresholds are test inputs, not production defaults. Snapshots cannot
+  reserve space against other writers or guarantee successful disk writes.
+  Read-only remounts, delayed write failures, multiple processes, retained
+  volumes and production permissions still require separate evidence.
 
 ## Reproduction and limits
 

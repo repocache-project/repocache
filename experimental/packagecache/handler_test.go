@@ -88,14 +88,23 @@ func setup(t *testing.T, mode string) *sample {
 	if mode == "inactive" {
 		i.Until = time.Now()
 	}
-	b := &budget{available: 8 << 20}
+	volume, err := openStore(v.dir, fixtureLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := volume.disk.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	b := volume.stage
 	if mode == "full" {
 		b.available = 0
 	}
 	cert := upstream.Certificate()
 	if mode == "wrong-ca" {
 		cert = nil
-		if _, err := newRoute(i, "host", cert, v.dir, b); err == nil {
+		if _, err := newRoute(i, "host", cert, volume); err == nil {
 			t.Fatal("missing CA")
 		}
 		cert = upstream.Certificate()
@@ -104,7 +113,7 @@ func setup(t *testing.T, mode string) *sample {
 		altered.Raw[0] ^= 1
 		cert = &altered
 	}
-	s, err := newRoute(i, front.Listener.Addr().String(), cert, v.dir, b)
+	s, err := newRoute(i, front.Listener.Addr().String(), cert, volume)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +232,7 @@ func TestDamagedDisk(t *testing.T) {
 }
 
 func TestSharedBudget(t *testing.T) {
-	b := &budget{available: 10}
+	b := &budget{available: 10, measure: func() (uint64, uint64, bool) { return 1024, 10, true }}
 	a, _ := b.NewLease(context.Background(), "a")
 	c, _ := b.NewLease(context.Background(), "c")
 	if a.Reserve(8) != nil || c.Reserve(3) == nil {

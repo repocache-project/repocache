@@ -12,6 +12,6 @@ require (
 	github.com/rs/zerolog v1.35.1 // indirect
 	github.com/soulteary/logger-kit/v3 v3.0.9 // indirect
 	github.com/soulteary/vfs-kit v1.4.7 // indirect
-	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/sys v0.50.0
 	lukechampine.com/blake3 v1.5.3 // indirect
 )
