@@ -1,0 +1,79 @@
+name: Experimental signed package cache
+
+on:
+  pull_request:
+    paths:
+      - 'experimental/packagecache/**'
+      - 'scripts/ci_native_package_cache.py'
+      - 'scripts/ci_client_native_fallback.py'
+      - 'scripts/ci_dnf_signed_rpm_fallback.py'
+      - 'scripts/ci_server_signed_dynamic_repository_native.py'
+      - '.github/workflows/server-native-package-cache.yml'
+  merge_group:
+
+permissions:
+  contents: read
+
+jobs:
+  signed-cache:
+    name: Signed package expiry (${{ matrix.platform }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: debian13
+            image: debian:trixie-slim
+            kind: apt
+          - platform: almalinux10
+            image: almalinux:10
+            kind: dnf
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify the Go distribution and modules, then build offline
+        working-directory: experimental/packagecache
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          curl --proto '=https' --fail --silent --show-error --max-time 120 \
+            https://dl.google.com/go/go1.27.5.linux-amd64.tar.gz -o "$RUNNER_TEMP/go.tar.gz"
+          echo "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91  $RUNNER_TEMP/go.tar.gz" | sha256sum -c -
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/go.tar.gz"
+          export GOROOT="$RUNNER_TEMP/go" PATH="$RUNNER_TEMP/go/bin:$PATH"
+          export GOENV=off GOWORK=off GOTOOLCHAIN=local GOTELEMETRY=off GOAUTH=off
+          export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org GOVCS='*:off'
+          go mod download
+          go mod verify
+          git diff --exit-code -- go.mod go.sum
+          export GOPROXY=off
+          go vet -mod=readonly ./...
+          go test -mod=readonly -race -count=1 -timeout=90s ./...
+          CGO_ENABLED=0 go test -mod=readonly -c -o "$RUNNER_TEMP/fixture" .
+      - name: Check real native clients with ephemeral trust and independent counters
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          docker run --rm --network bridge \
+            --env REPOCACHE_DISPOSABLE_SIGNED_ROUTE_CI=1 \
+            --mount "type=bind,source=$PWD,target=/workspace,readonly" \
+            --mount "type=bind,source=$RUNNER_TEMP/fixture,target=/opt/package-cache.test,readonly" \
+            --workdir /workspace '${{ matrix.image }}' \
+            sh -ec '
+              if command -v apt-get >/dev/null 2>&1; then
+                export DEBIAN_FRONTEND=noninteractive
+                apt-get update -qq
+                apt-get install -y -qq --no-install-recommends \
+                  python3 openssl gnupg ca-certificates dpkg-dev
+              else
+                dnf -y -q --enablerepo=crb install \
+                  python3 openssl gnupg2 ca-certificates \
+                  createrepo_c rpm-build rpm-sign dnf-plugins-core
+              fi
+              test -f /.dockerenv
+              PYTHONPATH=/workspace/src:/workspace/scripts \
+                python3 -B scripts/ci_native_package_cache.py "${{ matrix.kind }}"
+            '
