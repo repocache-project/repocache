@@ -111,13 +111,13 @@ def endpoint(config):
                 raise RuntimeError("fixture failed")
 
 
-def require_refusal(url, ca):
+def require_refusal(url, ca, status=502):
     ctx = ssl.create_default_context(cafile=str(ca))
     try:
         with urllib.request.urlopen(url, context=ctx, timeout=9):
             raise AssertionError("unexpected package delivery")
     except urllib.error.HTTPError as error:
-        if error.code != 502 or error.read():
+        if error.code != status or error.read():
             raise AssertionError("unexpected failure response") from error
 
 
@@ -169,8 +169,8 @@ def exercise(kind):
                 Origin=backend.url, Repository="signed-" + kind, Generation=policy,
                 Signer=hashlib.sha256(key.read_bytes()).hexdigest(),
                 Package=path, SHA256=hashlib.sha256(body).hexdigest(),
-                Metadata=[str(f.relative_to(repo)) for f in repo.rglob("*")
-                          if f.is_file() and f != package],
+                Metadata={str(f.relative_to(repo)): hashlib.sha256(f.read_bytes()).hexdigest()
+                          for f in repo.rglob("*") if f.is_file() and f != package},
                 Until=(datetime.datetime.now(datetime.timezone.utc)
                        + datetime.timedelta(minutes=6)).isoformat(),
                 CA=str(origin_ca), Cert=str(front_ca), Key=str(front_key), Events=str(events),
@@ -252,6 +252,11 @@ def exercise(kind):
                         raise AssertionError("tampered signed metadata was not refused")
                 finally:
                     bad.write_bytes(saved)
+                before = len(backend.hits)
+                require_refusal(url + path, front_ca, status=503)
+                if len(backend.hits) != before:
+                    raise AssertionError("retired generation contacted origin")
+                print(f"Native {kind} {policy} retired generation refused", flush=True)
             # Recover from the verified original source with fresh manager state.
             download(policy + "-recovered", backend.url, origin_ca, 1)
             print(f"Native {kind} {policy} refusal and independent recovery passed", flush=True)

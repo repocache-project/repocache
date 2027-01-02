@@ -84,7 +84,7 @@ func setup(t *testing.T, mode string) *sample {
 	}))
 	t.Cleanup(upstream.Close)
 	front := httptest.NewUnstartedServer(nil)
-	i := inventory{Origin: upstream.URL + "/repo/", Repository: "test", Package: "package", Metadata: []string{"index"}, SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(artifact))), Generation: "one", Signer: "key", Until: time.Now().Add(time.Minute)}
+	i := inventory{Origin: upstream.URL + "/repo/", Repository: "test", Package: "package", Metadata: map[string]string{"index": fmt.Sprintf("%x", sha256.Sum256([]byte("metadata")))}, SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(artifact))), Generation: "one", Signer: "key", Until: time.Now().Add(time.Minute)}
 	if mode == "inactive" {
 		i.Until = time.Now()
 	}
@@ -170,6 +170,7 @@ func TestFreshness(t *testing.T) {
 			s.check(t, "package", "", "", 200, "MISS", 1)
 			time.Sleep(150 * time.Millisecond)
 			s.check(t, "package", "", "", 200, "HIT", 1)
+			s.check(t, "index", "Range", "bytes=0-1", 400, "", 1)
 			s.check(t, "index", "", "", 200, "BYPASS", 2)
 			s.check(t, "index", "", "", 200, "BYPASS", 3)
 			s.check(t, "package", "Cache-Control", "no-cache", 200, "BYPASS", 4)

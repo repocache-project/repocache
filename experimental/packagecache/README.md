@@ -8,7 +8,7 @@ cache between this decision and the client.
 ## Trust and policy
 
 * A fixture supplies one package path and SHA-256 from the original build,
-  a metadata inventory, a short native deadline and a scoped HTTPS trust
+  an inventory of metadata hashes, a short native deadline and a scoped HTTPS trust
   anchor. An origin response cannot nominate its own digest or destination.
   The namespace covers all of those inputs plus origin, repository, signer
   and generation. Unknown targets, credentials and cookies are refused.
@@ -47,6 +47,15 @@ cache between this decision and the client.
   reserve space against other writers or guarantee successful disk writes.
   Read-only remounts, delayed write failures, multiple processes, retained
   volumes and production permissions still require separate evidence.
+
+Metadata ranges are refused locally. A full metadata GET with a changed hash
+retires this generation for package requests before forwarding those bytes
+to the native verifier. The final gate also covers in-flight responses.
+Reactivation requires a new trusted inventory. This test guard cannot detect
+an unseen publisher change, infer client history from a conditional request
+or reconcile overlapping valid snapshots. Ordinary client requests carry
+no signed generation identifier. Do not enable a changing repository on
+the strength of this experiment.
 
 ## Reproduction and limits
 

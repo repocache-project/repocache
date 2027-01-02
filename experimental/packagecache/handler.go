@@ -41,18 +41,19 @@ var (
 // Everything else on the explicit inventory is always fetched directly.
 type inventory struct {
 	Origin, Repository, Generation, Signer, Package, SHA256 string
-	Metadata                                                []string
+	Metadata                                                map[string]string
 	Until                                                   time.Time
 }
 type route struct {
 	inventory
 	host, prefix, key string
-	metadata          map[string]bool
+	metadata          map[string]string
 	transport         *http.Transport
 	shared            *cache.Handler
 	*store
-	mu        sync.RWMutex
-	withdrawn bool
+	mu              sync.RWMutex
+	withdrawn       bool
+	metadataChanged bool
 }
 
 func newRoute(i inventory, host string, ca *x509.Certificate, poolStore *store) (*route, error) {
@@ -60,12 +61,12 @@ func newRoute(i inventory, host string, ca *x509.Certificate, poolStore *store) 
 		!pathName.MatchString(i.Package) || !digest.MatchString(i.SHA256) || i.Signer == "" || i.Generation == "" || i.Until.IsZero() || ca == nil {
 		return nil, fmt.Errorf("invalid inventory")
 	}
-	m := make(map[string]bool)
-	for _, p := range i.Metadata {
-		if p == i.Package || !pathName.MatchString(p) {
+	m := make(map[string]string)
+	for p, hash := range i.Metadata {
+		if p == i.Package || !pathName.MatchString(p) || !digest.MatchString(hash) {
 			return nil, fmt.Errorf("invalid metadata")
 		}
-		m[p] = true
+		m[p] = hash
 	}
 	raw, err := json.Marshal(i)
 	if err != nil {
@@ -225,11 +226,12 @@ func (s *route) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400)
 		return
 	}
-	if !s.metadata[path] && path != s.Package {
+	expected, metadata := s.metadata[path]
+	if !metadata && path != s.Package {
 		fail(w, 404)
 		return
 	}
-	direct := s.metadata[path] || r.Method != "GET"
+	direct := metadata || r.Method != "GET"
 	fields := make(http.Header)
 	for name, v := range r.Header {
 		if len(v) != 1 || v[0] == "" {
@@ -261,6 +263,12 @@ func (s *route) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// A caller must not be able to retire an inventory by requesting
+	// partial metadata that cannot match a complete index.
+	if metadata && (fields.Get("Range") != "" || fields.Get("If-Range") != "") {
+		fail(w, 400)
+		return
+	}
 	select {
 	case s.slots <- struct{}{}:
 		defer func() { <-s.slots }()
@@ -269,7 +277,7 @@ func (s *route) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.RLock()
-	active := !s.withdrawn && start.Add(margin).Before(s.Until)
+	active := !s.withdrawn && (metadata || !s.metadataChanged) && start.Add(margin).Before(s.Until)
 	s.mu.RUnlock()
 	if !active {
 		fail(w, 503)
@@ -308,13 +316,22 @@ func (s *route) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// A changed index cannot establish
+	// continuity with this inventory. Before exposing the metadata to the
+	// native verifier, drain earlier sends and retire package delivery.
+	// A subsequent matching response must not reactivate this generation.
+	if metadata && r.Method == "GET" && n == 200 && fmt.Sprintf("%x", sha256.Sum256(data)) != expected {
+		s.mu.Lock()
+		s.metadataChanged = true
+		s.mu.Unlock()
+	}
 	// No provisional cache bytes or fields have reached the native client.
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	now := time.Now()
 	drift := now.Round(0).Sub(anchor.Round(0)) - now.Sub(anchor)
 	rc := http.NewResponseController(w)
-	if s.withdrawn || drift.Abs() >= 50*time.Millisecond || !now.Add(margin).Before(s.Until) ||
+	if s.withdrawn || (!metadata && s.metadataChanged) || drift.Abs() >= 50*time.Millisecond || !now.Add(margin).Before(s.Until) ||
 		r.Context().Err() != nil || rc.SetWriteDeadline(now.Add(margin)) != nil {
 		fail(w, 503)
 		return
